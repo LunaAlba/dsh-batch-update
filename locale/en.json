@@ -1,0 +1,9 @@
+{
+  "meta": {
+    "title": "Plugin updates",
+    "description": "Check every installed plugin for a newer version and update the ones you tick, one after another. Runs in the background, so closing Settings does not stop it."
+  },
+  "nav": {
+    "label": "Plugin updates"
+  }
+}

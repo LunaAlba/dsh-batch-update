@@ -1,0 +1,58 @@
+{
+  "name": "dsh-batch-update",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "勾选式批量更新已安装的 DSH 插件：走 DSH 原生更新引擎（不碰 pnpm），更新前自动备份、失败自动回滚，关掉页面也继续跑。",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "plugin-update",
+    "batch-update",
+    "cordis"
+  ],
+  "author": "LunaAlba",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LunaAlba/dsh-batch-update.git"
+  },
+  "homepage": "https://github.com/LunaAlba/dsh-batch-update#readme",
+  "bugs": {
+    "url": "https://github.com/LunaAlba/dsh-batch-update/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "test"
+  ],
+  "scripts": {
+    "test": "node test/logic.mjs && node test/features.mjs && node test/offline.mjs && node test/render.mjs"
+  },
+  "icon": "./icon.svg",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}
