@@ -240,7 +240,24 @@ check('failed round cleared the disabled list', snap.update.disabledNames.length
 
 // 7. the remembered answer is a persisted setting
 answer = await call('POST', '/api/batch-update/settings', { autoDisableInUse: true });
-check('remember answer persists', answer.body.data.settings.autoDisableInUse === true);
+// 8. the id alone is enough: a mounted entry whose name differs still blocks
+loaderEntries = [{ options: { id: 'entry-delta', name: 'delta-alias' }, fiber: { uid: 7 } }];
+bundles[2].rows = [{ rowId: 'delta#0', moduleName: 'delta', entryId: 'entry-delta' }];
+answer = await call('POST', '/api/batch-update/preflight', { names: ['delta'] });
+check('entry id alone marks a row live', answer.body.data.inUse.map((e) => e.name).join(',') === 'delta', JSON.stringify(answer.body.data));
+
+// 9. rows shaped as plain strings must not crash the probe, and must not claim to be live
+loaderEntries = [];
+answer = await call('POST', '/api/batch-update/preflight', { names: ['alpha', 'beta', 'delta'] });
+check('string rows are harmless', answer.status === 200 && answer.body.data.inUse.length === 0, JSON.stringify(answer.body.data));
+
+// 10. the read-only diag route explains what the host sees
+const diag = await call('GET', '/api/batch-update/diag');
+check('diag reports loader readability', diag.body.data.loaderReadable === true);
+check('diag lists rows with entry ids', JSON.stringify(diag.body.data.bundles.find((b) => b.name === 'alpha')?.rows ?? []).includes('entry-alpha'));
+
+const saved = await call('POST', '/api/batch-update/settings', { autoDisableInUse: true });
+check('remember answer persists', saved.body.data.settings.autoDisableInUse === true);
 answer = await call('POST', '/api/batch-update/settings', { autoDisableInUse: 'yes' });
 check('non-boolean refused', answer.body.data.settings.autoDisableInUse === true);
 

@@ -856,19 +856,20 @@ class BatchUpdater {
       loader = null;
     }
     if (!loader || typeof loader.entries !== 'function') return null;
-    const live = new Set();
+    const ids = new Set();
+    const names = new Set();
     try {
       for (const entry of loader.entries()) {
         const options = entry?.options;
         const fiber = entry?.fiber;
-        if (!options || typeof options.id !== 'string') continue;
-        if (!fiber || fiber.uid == null) continue;
-        live.add(options.id + '\u0000' + (options.name ?? ''));
+        if (!options || !fiber || fiber.uid == null) continue;
+        if (typeof options.id === 'string' && options.id !== '') ids.add(options.id);
+        if (typeof options.name === 'string' && options.name !== '') names.add(options.name);
       }
     } catch {
       return null;
     }
-    return live;
+    return { ids, names };
   }
 
   /**
@@ -890,12 +891,8 @@ class BatchUpdater {
     const out = [];
     for (const bundle of Array.isArray(bundles) ? bundles : []) {
       if (!bundle || !wanted.has(bundle.name)) continue;
-      const rows = Array.isArray(bundle.rows) ? bundle.rows : [];
-      const hit = rows.filter((row) => {
-        if (!row || typeof row.entryId !== 'string' || row.entryId === '') return false;
-        if (!live) return true;
-        return live.has(row.entryId + '\u0000' + (row.moduleName ?? ''));
-      });
+      const rows = Array.isArray(bundle.rows) ? bundle.rows.map(normaliseRow).filter(Boolean) : [];
+      const hit = rows.filter((row) => rowIsLive(row, live));
       if (hit.length > 0) {
         out.push({
           name: bundle.name,
@@ -1182,6 +1179,29 @@ class BatchUpdater {
   }
 }
 
+/** A bundle row, however this DSH version happens to shape it. */
+function normaliseRow(row) {
+  if (typeof row === 'string') return row === '' ? null : { rowId: row, moduleName: null, entryId: null };
+  if (!row || typeof row !== 'object') return null;
+  return {
+    rowId: typeof row.rowId === 'string' ? row.rowId : null,
+    moduleName: typeof row.moduleName === 'string' ? row.moduleName : typeof row.name === 'string' ? row.name : null,
+    entryId: typeof row.entryId === 'string' && row.entryId !== '' ? row.entryId : null,
+  };
+}
+
+/**
+ * Is one row currently mounted? The loader entry id is the strong signal; the
+ * module name only stands in when the manager gave us no entry id at all.
+ * When the loader cannot be read, a row that owns an entry id is assumed live.
+ */
+function rowIsLive(row, live) {
+  if (!live) return Boolean(row.entryId);
+  if (row.entryId && live.ids.has(row.entryId)) return true;
+  if (!row.entryId && row.moduleName && live.names.has(row.moduleName)) return true;
+  return false;
+}
+
 /** Thrown when a running bundle needs to be unplugged and the caller did not agree to it. */
 class NeedsOff extends Error {
   constructor(running) {
@@ -1366,6 +1386,31 @@ export function apply(ctx) {
             if (method === 'POST' && route === `${ROUTE}/cancel`) {
               const cancelled = center.cancel();
               return send(res, 200, { ok: true, data: { cancelled, state: center.snapshot() } });
+            }
+
+            if (method === 'GET' && route === `${ROUTE}/diag`) {
+              // Read-only: what the manager calls a row, and what the loader calls a live entry.
+              let bundles = [];
+              try {
+                bundles = await center.ctx.pluginManager.listBundles();
+              } catch {
+                bundles = [];
+              }
+              const live = center.liveEntries();
+              return send(res, 200, {
+                ok: true,
+                data: {
+                  loaderReadable: live !== null,
+                  liveEntryIds: live ? [...live.ids].slice(0, 40) : [],
+                  liveNames: live ? [...live.names].slice(0, 40) : [],
+                  bundles: (Array.isArray(bundles) ? bundles : []).slice(0, 40).map((bundle) => ({
+                    name: bundle?.name,
+                    enabled: bundle?.enabled,
+                    rows: (Array.isArray(bundle?.rows) ? bundle.rows : []).slice(0, 12).map((row) => normaliseRow(row)),
+                    rawRow: Array.isArray(bundle?.rows) ? bundle.rows.slice(0, 2) : [],
+                  })),
+                },
+              });
             }
 
             if (method === 'POST' && route === `${ROUTE}/settings`) {
