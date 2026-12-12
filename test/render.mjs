@@ -10,11 +10,20 @@ globalThis.window = { __ModuleLoader__: { load: (definition) => { captured = def
 
 // ── minimal hooks runtime (one hook store per component type) ──────────────
 let frame = null;
+const isElement = (node) => !!node && typeof node === 'object' && (typeof node.type === 'string' || typeof node.type === 'function') && !!node.props;
 const React = {
-  createElement: (type, props, ...children) => ({
-    type,
-    props: { ...(props ?? {}), children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false) },
-  }),
+  createElement: (type, props, ...children) => {
+    const flat = children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false);
+    for (const child of flat) {
+      // React throws when a plain object lands in a child slot (a localized title
+      // map, for instance) and the host then blanks the whole slot, so the probe
+      // has to fail the same way instead of quietly accepting it.
+      if (typeof child === 'object' && !isElement(child)) {
+        throw new Error('Objects are not valid as a React child (found: object with keys {' + Object.keys(child ?? {}).join(', ') + '})');
+      }
+    }
+    return { type, props: { ...(props ?? {}), children: flat } };
+  },
   useState: (initial) => {
     const store = frame;
     const slot = store.hooks[store.index] ?? (store.hooks[store.index] = { value: typeof initial === 'function' ? initial() : initial });
@@ -60,12 +69,17 @@ let snapshotBody = { ok: true, data: null };
 let fetchCount = 0;
 let fetchLog = [];
 let restartAvailable = false;
+/** Answer for POST /preflight; null keeps the default snapshot answer. */
+let preflightBody = null;
 globalThis.window.confirm = () => true;
 globalThis.fetch = async (url, init) => {
   fetchCount += 1;
   fetchLog.push({ url: String(url), method: (init && init.method) || 'GET', body: init && init.body });
   if (String(url).includes('/plugins/dsh-restart-now/status')) {
     return { ok: restartAvailable, json: async () => ({ ok: restartAvailable }) };
+  }
+  if (preflightBody && String(url).includes('/preflight')) {
+    return { ok: true, json: async () => preflightBody };
   }
   return { ok: true, json: async () => snapshotBody };
 };
@@ -149,9 +163,13 @@ function expand(node) {
 }
 
 /** Render the registered page component and let effects/state settle. */
-async function renderPage(props, rounds = 6) {
-  stores = new Map();
-  pendingEffects.length = 0;
+async function renderPage(props, rounds = 6, keep = false) {
+  // keep=true reuses the hook stores, so a click made after the previous render
+  // still shows up in this one (the in-use dialog needs that).
+  if (!keep) {
+    stores = new Map();
+    pendingEffects.length = 0;
+  }
   let tree = null;
   for (let round = 0; round < rounds; round += 1) {
     const fetchesBefore = fetchCount;
@@ -422,6 +440,71 @@ view = await renderPage({ t: (key) => key, close: () => {} });
 body = text(view);
 check('restart button when restart-now answers', body.includes('立即重启'));
 
+
+// ── 9. in-use dialog with localized titles (regression) ────────────────────
+// Reported symptom: pressing 更新选中 while a plugin was running blanked the
+// pane, because the dialog rendered a localized title map as a React child.
+let rendererRejectsObjects = false;
+try {
+  React.createElement('strong', null, { en: 'x', zh: 'y' });
+} catch {
+  rendererRejectsObjects = true;
+}
+check('probe renderer rejects object children like React does', rendererRejectsObjects);
+
+const pageProps = { t: (key) => key, close: () => {} };
+const inUse = [
+  { name: 'dsh-context', title: { en: 'Context', zh: '上下文洞察', 'zh-CN': '上下文洞察' }, plugins: ['dsh-context'] },
+  { name: 'dsh-mnemon', title: { en: 'Mnemon', zh: '可组合记忆' }, plugins: ['dsh-mnemon'] },
+];
+snapshotBody = { ok: true, data: { ...base, settings: { ...settings, autoDisableInUse: false } } };
+preflightBody = { ok: true, data: { inUse } };
+
+let dialogError = null;
+try {
+  view = await renderPage(pageProps);
+  const firstRowBox = collect(view, (node) => node.props?.role === 'checkbox')[0];
+  if (firstRowBox) firstRowBox.props.onClick();
+  view = await renderPage(pageProps, 6, true);
+  body = text(view);
+  check('one row selected before updating', body.includes('已选 1 项'), body.slice(0, 120));
+
+  fetchLog = [];
+  const updateSelected = buttonByText('更新选中');
+  if (updateSelected) updateSelected.props.onClick();
+  await settle();
+  view = await renderPage(pageProps, 6, true);
+  body = text(view);
+  check('in-use dialog opens', collect(view, (node) => node.props?.role === 'dialog').length === 1, body.slice(0, 160));
+  check('dialog resolves localized titles', body.includes('上下文洞察') && body.includes('可组合记忆'), body.slice(0, 200));
+  check('dialog names the running plugins', body.includes('dsh-context') && body.includes('dsh-mnemon'));
+  check('nothing is updated before confirming', !fetchLog.some((entry) => entry.method === 'POST' && entry.url.includes('/update')), JSON.stringify(fetchLog.map((entry) => entry.url)));
+
+  const cancelDialog = buttonByText('取消');
+  if (cancelDialog) cancelDialog.props.onClick();
+  view = await renderPage(pageProps, 6, true);
+  check('cancel closes the dialog', collect(view, (node) => node.props?.role === 'dialog').length === 0);
+  check('cancel starts no update', !fetchLog.some((entry) => entry.method === 'POST' && entry.url.includes('/update')));
+
+  const updateAgain = buttonByText('更新选中');
+  if (updateAgain) updateAgain.props.onClick();
+  await settle();
+  view = await renderPage(pageProps, 6, true);
+  fetchLog = [];
+  const confirmDialog = buttonByText('停用并更新');
+  if (confirmDialog) confirmDialog.props.onClick();
+  await settle();
+  view = await renderPage(pageProps, 6, true);
+  check(
+    'confirming sends the update with allowDisable',
+    fetchLog.some((entry) => entry.method === 'POST' && entry.url.includes('/update') && String(entry.body).includes('"allowDisable":true')),
+    JSON.stringify(fetchLog.map((entry) => entry.url + ' ' + entry.body)),
+  );
+} catch (error) {
+  dialogError = String((error && error.message) || error);
+  check('in-use dialog flow renders without crashing', false, dialogError);
+}
+preflightBody = null;
 
 const failed = checks.filter((entry) => !entry.ok);
 console.log('\n' + (checks.length - failed.length) + '/' + checks.length + ' render checks passed');

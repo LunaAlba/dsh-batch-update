@@ -1200,7 +1200,7 @@ window.__ModuleLoader__.load({
                 'ul',
                 { className: 'uc_modalList' },
                 ...pending.inUse.map((entry) =>
-                  h('li', { key: entry.name }, h('strong', null, entry.title || entry.name), h('span', { className: 'uc_modalWho' }, Array.isArray(entry.plugins) ? entry.plugins.join('、') : '')),
+                  h('li', { key: entry.name }, h('strong', null, resolveText(entry.title, lang) || entry.name), h('span', { className: 'uc_modalWho' }, Array.isArray(entry.plugins) ? entry.plugins.join('、') : '')),
                 ),
               ),
               h(
