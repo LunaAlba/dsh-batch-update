@@ -230,6 +230,11 @@ class BatchUpdater {
     this.busyCheck = false;
     this.busyUpdate = false;
     this.currentRequestId = null;
+    /** A round that was cut short: restored from its backup on the next boot. */
+    this.recovery = null;
+    /** Run ids whose crash was already rolled back automatically. */
+    this.recoveredRuns = [];
+    this.lastAutoRecover = null;
     /** Set by the plugin to re-arm the background schedule after settings change. */
     this.onSettings = null;
 
@@ -288,6 +293,18 @@ class BatchUpdater {
       saved = null;
     }
     if (!saved || saved.version !== STATE_VERSION) return;
+    if (saved.update && saved.update.status === 'running' && saved.update.runId && saved.update.backupId) {
+      this.recovery = {
+        runId: saved.update.runId,
+        backupId: saved.update.backupId,
+        startedAt: saved.update.startedAt ?? null,
+        current: saved.update.current ?? null,
+        at: nowIso(),
+      };
+    }
+    if (Array.isArray(saved.recoveredRuns)) {
+      this.recoveredRuns = saved.recoveredRuns.filter((id) => typeof id === 'string').slice(-50);
+    }
     if (saved.settings && typeof saved.settings === 'object') {
       this.settings = { ...DEFAULT_SETTINGS, ...saved.settings };
     }
@@ -339,6 +356,9 @@ class BatchUpdater {
       trash: this.trash,
       history: this.history.slice(0, HISTORY_MAX),
       lastRestore: this.lastRestore,
+      recovery: this.recovery,
+      recoveredRuns: this.recoveredRuns,
+      lastAutoRecover: this.lastAutoRecover,
     };
     const tmp = `${this.file}.tmp`;
     try {
@@ -372,6 +392,8 @@ class BatchUpdater {
       history: this.history.slice(0, 20),
       trashCount: this.trash.length,
       lastRestore: this.lastRestore,
+      recovery: this.recovery,
+      autoRecover: this.lastAutoRecover,
       serverNow: nowIso(),
     };
   }
@@ -584,6 +606,53 @@ class BatchUpdater {
     this.lastRestore = { at: nowIso(), backupId: id, restored, missing };
     this.persist();
     return { code: 'ok', restored, missing, restartRequired: true };
+  }
+
+  /**
+   * A round that never reached its finally block means the host died mid-install.
+   * Put the profile files back to the round's own backup so the next boot is the
+   * state the user already had, then tell the page what happened.
+   */
+  autoRecover() {
+    const recovery = this.recovery;
+    if (!recovery) return null;
+    if (this.recoveredRuns.includes(recovery.runId)) {
+      this.recovery = null;
+      this.persist();
+      return null;
+    }
+    const backup = this.backups.find((entry) => entry.id === recovery.backupId);
+    if (!backup) {
+      this.recovery = null;
+      this.update.status = 'interrupted';
+      this.update.interruptReason = '上一轮更新被中断，但这一轮的更新前备份已经不在了，请在「更新前备份」里检查';
+      this.lastAutoRecover = { code: 'no-backup', backupId: recovery.backupId, at: nowIso() };
+      this.persist();
+      return this.lastAutoRecover;
+    }
+    // No before-restore snapshot here: the state we leave behind is the crash itself.
+    const dir = this.backupDir(recovery.backupId);
+    const restored = [];
+    const missing = [];
+    for (const name of Object.keys(backup.files ?? {})) {
+      try {
+        fs.copyFileSync(path.join(dir, name), path.join(this.profileDir, name));
+        restored.push(name);
+      } catch {
+        missing.push(name);
+      }
+    }
+    this.recoveredRuns = [...this.recoveredRuns, recovery.runId].slice(-50);
+    const when = recovery.startedAt ?? recovery.at;
+    const where = recovery.current ? `更新「${recovery.current}」时` : '结束前';
+    this.update.status = 'interrupted';
+    this.update.finishedAt = this.update.finishedAt ?? nowIso();
+    this.update.interruptReason = `上一轮更新在 ${where}被中断（${when}），已自动回滚到更新前，DSH 可以正常启动；可点「继续更新」重试`;
+    this.lastRestore = { at: nowIso(), backupId: recovery.backupId, restored, missing, auto: true };
+    this.lastAutoRecover = { code: missing.length > 0 ? 'partial' : 'ok', backupId: recovery.backupId, restored, missing, at: nowIso() };
+    this.recovery = null;
+    this.persist();
+    return this.lastAutoRecover;
   }
 
   // ── history ────────────────────────────────────────────────────────────────
@@ -992,6 +1061,25 @@ function crossOrigin(req) {
 
 export function apply(ctx) {
   const center = new BatchUpdater(ctx);
+  if (center.recovery) {
+    try {
+      const outcome = center.autoRecover();
+      if (outcome && (outcome.code === 'ok' || outcome.code === 'partial')) {
+        console.warn('[dsh-batch-update] previous round was cut short; rolled the profile back to backup ' + outcome.backupId);
+        // The list on disk describes the round that just got rolled back; re-read it.
+        const timer = setTimeout(() => {
+          try {
+            if (!center.busyUpdate && !center.busyCheck) void center.runCheck();
+          } catch {
+            /* a boot-time check must never break startup */
+          }
+        }, 3000);
+        timer.unref?.();
+      }
+    } catch (error) {
+      console.error('[dsh-batch-update] auto recover failed: ' + messageOf(error));
+    }
+  }
 
   // Background schedule: silent registry checks only, never installs.
   let timers = [];
