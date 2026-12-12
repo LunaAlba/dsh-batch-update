@@ -89,6 +89,25 @@ function messageOf(error) {
   return String(error.message ?? error);
 }
 
+/**
+ * Replace a file in one step: write a sibling temp file, then rename it over the
+ * target. A power cut leaves either the old file or the new one, never a half.
+ */
+function writeFileAtomic(target, buffer) {
+  const tmp = `${target}.batchupdate-${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, buffer);
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* the write error is the one worth reporting */
+    }
+    throw error;
+  }
+}
+
 const NETWORK_HINT = /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network|socket hang up|getaddrinfo|timeout/i;
 
 /** Turns a raw fetch/registry failure into one sentence a person can act on. */
@@ -485,7 +504,11 @@ class BatchUpdater {
     try {
       fs.mkdirSync(dir, { recursive: true });
       for (const name of Object.keys(files)) {
-        fs.copyFileSync(path.join(this.profileDir, name), path.join(dir, name));
+        const to = path.join(dir, name);
+        writeFileAtomic(to, fs.readFileSync(path.join(this.profileDir, name)));
+        // A backup nobody verified is a backup that may be half there.
+        const written = createHash('sha256').update(fs.readFileSync(to)).digest('hex');
+        if (written !== files[name].sha256) throw new Error(`备份 ${name} 校验不一致`);
       }
     } catch (error) {
       try {
@@ -591,21 +614,57 @@ class BatchUpdater {
       /* the restore itself is what the operator asked for */
     }
     const dir = this.backupDir(id);
+    const { restored, missing } = this.copyFilesIntoProfile(dir, Object.keys(entry.files ?? {}));
+    this.lastRestore = { at: nowIso(), backupId: id, restored, missing };
+    this.persist();
+    return { code: 'ok', restored, missing, restartRequired: true };
+  }
+
+  /** Can DSH still read the manifest on disk? The one file a half write kills. */
+  verifyProfile() {
+    const problems = [];
+    const manifest = path.join(this.profileDir, 'package.json');
+    try {
+      const text = fs.readFileSync(manifest, 'utf8');
+      if (!text.trim()) problems.push('package.json 是空的');
+      else {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) problems.push('package.json 不是对象');
+      }
+    } catch (error) {
+      // A profile without a manifest is not damage: there was nothing to corrupt.
+      if (error?.code !== 'ENOENT') problems.push(`package.json 读不出来：${messageOf(error)}`);
+    }
+    return { ok: problems.length === 0, problems };
+  }
+
+  /** Copy names from one backup directory back into the profile, one atomic write each. */
+  copyFilesIntoProfile(dir, names) {
     const restored = [];
     const missing = [];
-    for (const name of Object.keys(entry.files ?? {})) {
-      const from = path.join(dir, name);
-      const to = path.join(this.profileDir, name);
+    for (const name of names) {
       try {
-        fs.copyFileSync(from, to);
+        writeFileAtomic(path.join(this.profileDir, name), fs.readFileSync(path.join(dir, name)));
         restored.push(name);
       } catch {
         missing.push(name);
       }
     }
-    this.lastRestore = { at: nowIso(), backupId: id, restored, missing };
-    this.persist();
-    return { code: 'ok', restored, missing, restartRequired: true };
+    return { restored, missing };
+  }
+
+  /**
+   * The profile on disk stopped being readable: put this round's own backup
+   * back right away, before the broken state can reach the next boot.
+   * Returns the one-line message to show against the plugin that broke it.
+   */
+  repairProfile(reason) {
+    const backup = this.update.backupId ? this.backups.find((entry) => entry.id === this.update.backupId) : null;
+    if (!backup) return `${reason}；这一轮没有可用的更新前备份，请手动处理`;
+    const { restored, missing } = this.copyFilesIntoProfile(this.backupDir(backup.id), Object.keys(backup.files ?? {}));
+    this.lastRestore = { at: nowIso(), backupId: backup.id, restored, missing, auto: true, reason: 'profile-broken' };
+    if (missing.length > 0) return `${reason}；自动还原时这些文件没写回去（${missing.join('、')}），请手动处理`;
+    return `${reason}，已自动还原到本轮更新前`;
   }
 
   /**
@@ -631,17 +690,7 @@ class BatchUpdater {
       return this.lastAutoRecover;
     }
     // No before-restore snapshot here: the state we leave behind is the crash itself.
-    const dir = this.backupDir(recovery.backupId);
-    const restored = [];
-    const missing = [];
-    for (const name of Object.keys(backup.files ?? {})) {
-      try {
-        fs.copyFileSync(path.join(dir, name), path.join(this.profileDir, name));
-        restored.push(name);
-      } catch {
-        missing.push(name);
-      }
-    }
+    const { restored, missing } = this.copyFilesIntoProfile(this.backupDir(recovery.backupId), Object.keys(backup.files ?? {}));
     this.recoveredRuns = [...this.recoveredRuns, recovery.runId].slice(-50);
     const when = recovery.startedAt ?? recovery.at;
     const where = recovery.current ? `更新「${recovery.current}」时` : '结束前';
@@ -907,15 +956,20 @@ class BatchUpdater {
           }
           const status =
             application === 'applied' ? 'ok' : application === 'restart-required' ? 'restart' : application === 'overridden' ? 'warn' : 'failed';
+          // `updateBundle` writes the profile manifest itself, so the only defence
+          // against a half-written one is to read it back now and repair on the spot.
+          const health = status === 'failed' ? { ok: true, problems: [] } : this.verifyProfile();
+          const healthFailure = health.ok ? null : this.repairProfile(`更新「${item.name}」后 profile 文件损坏（${health.problems.join('；')}）`);
           this.results.push({
             name: item.name,
             title: item.title,
             from: item.from,
             to: item.to,
-            status,
-            application,
+            status: healthFailure ? 'failed' : status,
+            application: healthFailure ? 'failed' : application,
             restartReason: payload?.result?.restartReason ?? null,
             message:
+              healthFailure ??
               message ??
               (status === 'failed'
                 ? describeFailure(payload)
@@ -926,6 +980,13 @@ class BatchUpdater {
                     : null),
             at: nowIso(),
           });
+          if (healthFailure) {
+            this.update.interruptReason = healthFailure;
+            this.update.done += 1;
+            this.update.step = null;
+            this.persist();
+            break;
+          }
         } catch (error) {
           this.results.push({
             name: item.name,
