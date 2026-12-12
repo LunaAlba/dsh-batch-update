@@ -1,6 +1,6 @@
 {
   "name": "dsh-batch-update",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": false,
   "type": "module",
   "description": "勾选式批量更新已安装的 DSH 插件：走 DSH 原生更新引擎（不碰 pnpm），更新前自动备份、失败自动回滚，关掉页面也继续跑。",
@@ -39,7 +39,7 @@
     "test"
   ],
   "scripts": {
-    "test": "node test/recover.mjs && node test/logic.mjs && node test/features.mjs && node test/offline.mjs && node test/render.mjs"
+    "test": "node test/logic.mjs && node test/inuse.mjs && node test/recover.mjs && node test/features.mjs && node test/offline.mjs && node test/render.mjs"
   },
   "icon": "./icon.svg",
   "dsh": {

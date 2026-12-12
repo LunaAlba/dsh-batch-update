@@ -1,0 +1,252 @@
+/**
+ * Offline check for the "unplug the running plugin first" path.
+ *
+ * Real DSH refuses `updateBundle` with `bundle-in-use` while a bundle's row is
+ * still carried by a mounted loader entry. That refusal is the exact thing this
+ * test stubs: `alpha` and `beta` are marked live, `delta` is not.
+ *
+ * Run: node test/inuse.mjs
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-inuse-'));
+process.env.DSH_HOME = home;
+
+const { apply } = await import(new URL('../index.js', import.meta.url).href);
+
+const bundles = [
+  {
+    name: 'alpha',
+    installed: true,
+    update: 'registry',
+    version: '1.0.0',
+    enabled: true,
+    meta: { title: '阿尔法' },
+    rows: [{ rowId: 'alpha#0', moduleName: 'alpha', entryId: 'entry-alpha' }],
+  },
+  {
+    name: 'beta',
+    installed: true,
+    update: 'registry',
+    version: '1.0.0',
+    enabled: true,
+    meta: { title: '贝塔' },
+    rows: [{ rowId: 'beta#0', moduleName: 'beta', entryId: 'entry-beta' }],
+  },
+  {
+    name: 'delta',
+    installed: true,
+    update: 'registry',
+    version: '1.0.0',
+    enabled: true,
+    meta: { title: '德尔塔' },
+    rows: [{ rowId: 'delta#0', moduleName: 'delta' }],
+  },
+];
+
+const versionsFor = {
+  alpha: [{ version: '1.1.0', bundle: true, tags: ['latest'] }],
+  beta: [{ version: '1.1.0', bundle: true, tags: ['latest'] }],
+  delta: [{ version: '1.1.0', bundle: true, tags: ['latest'] }],
+};
+
+/** Every call the plugin makes, in order — that order is half the contract. */
+const calls = [];
+let progressListener = null;
+/** Which loader entries exist; `beta`'s entry exists but has no mounted fiber. */
+let loaderEntries = [
+  { options: { id: 'entry-alpha', name: 'alpha' }, fiber: { uid: 1 } },
+  { options: { id: 'entry-beta', name: 'beta' }, fiber: null },
+];
+
+const pluginManager = {
+  async listBundles() {
+    calls.push(['listBundles']);
+    return bundles;
+  },
+  async listVersions(name) {
+    const versions = versionsFor[name] ?? [];
+    return { status: 'listed', installed: '1.0.0', registry: 'https://registry.npmjs.org', attempts: [], versions, omitted: 0 };
+  },
+  async updateBundle(name, version, options) {
+    calls.push(['updateBundle', name, version]);
+    // The real refusal depends on the row still being mounted — the stub keeps
+    // that truth in the loader list, so switching it off is what unblocks it.
+    if (!loaderEntries.some((entry) => entry.options.name === name && entry.fiber)) {
+      /* nothing is mounted: the replace is allowed */
+    } else {
+      const error = new Error('bundle-in-use: ' + name + ' is still mounted');
+      error.code = 'bundle-in-use';
+      throw error;
+    }
+    if (progressListener) progressListener({ requestId: options.requestId, step: 'installing' });
+    return { from: '1.0.0', to: version, step: 'install', result: { changed: true, application: 'applied', stage: 'install', target: name } };
+  },
+  async setBundleEnabled(name, enabled) {
+    calls.push(['setBundleEnabled', name, enabled]);
+    const entry = loaderEntries.find((item) => item.options.name === name);
+    if (entry) entry.fiber = enabled ? { uid: 1 } : null;
+    return { application: 'applied', changed: true };
+  },
+};
+
+let registered = null;
+const ctx = {
+  pluginManager,
+  webServer: {
+    register(options) {
+      registered = options;
+      return () => {
+        registered = null;
+      };
+    },
+  },
+  get(name) {
+    if (name !== 'loader') return undefined;
+    return { entries: () => loaderEntries };
+  },
+  on(event, listener) {
+    if (event === 'plugin-manager/update-state') progressListener = listener;
+    return () => {};
+  },
+  effect(fn) {
+    const dispose = fn();
+    return typeof dispose === 'function' ? dispose : () => {};
+  },
+};
+
+apply(ctx);
+if (!registered) throw new Error('webServer.register was not called');
+
+function fakeRes() {
+  const out = { status: 0, body: null };
+  const res = {
+    writeHead(status) {
+      out.status = status;
+    },
+    end(text) {
+      out.body = JSON.parse(text);
+    },
+    destroy() {},
+  };
+  return { res, out };
+}
+
+async function call(method, url, body) {
+  const { res, out } = fakeRes();
+  const req = {
+    method,
+    url,
+    headers: { host: '127.0.0.1:58204' },
+    on(event, listener) {
+      if (event === 'data' && body !== undefined) listener(Buffer.from(JSON.stringify(body)));
+      if (event === 'end') listener();
+      return this;
+    },
+    destroy() {},
+  };
+  await registered.handler(req, res);
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function state() {
+  const answer = await call('GET', '/api/batch-update/state');
+  return answer.body.data;
+}
+async function waitIdle(label, timeoutMs = 8000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const snap = await state();
+    if (snap.update.status !== 'running') return snap;
+    await sleep(25);
+  }
+  throw new Error('timeout waiting for ' + label);
+}
+
+const results = [];
+function check(name, ok, detail) {
+  results.push({ name, ok, detail });
+  console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' :: ' + detail : ''));
+}
+
+// 1. a check fills the list
+await call('POST', '/api/batch-update/check', {});
+let started = Date.now();
+while (Date.now() - started < 8000) {
+  const snap = await state();
+  if (snap.check.status !== 'running') break;
+  await sleep(25);
+}
+let snap = await state();
+check('check listed three', snap.items.length === 3, snap.items.map((i) => i.name).join(','));
+check('autoDisable defaults off', snap.settings.autoDisableInUse === false);
+
+// 2. preflight names only what is actually mounted (alpha), not the idle row (beta)
+let answer = await call('POST', '/api/batch-update/preflight', { names: ['alpha', 'beta', 'delta'] });
+check('preflight 200', answer.status === 200);
+const inUse = answer.body.data.inUse.map((entry) => entry.name);
+check('preflight finds the mounted bundle only', inUse.join(',') === 'alpha', inUse.join(','));
+check('preflight carries plugin names', (answer.body.data.inUse[0]?.plugins ?? []).includes('alpha'));
+
+// 3. without allowDisable a running bundle is skipped, and nothing is switched off
+calls.length = 0;
+await call('POST', '/api/batch-update/update', { names: ['alpha'] });
+snap = await waitIdle('skip round');
+const skip = snap.results.find((result) => result.name === 'alpha');
+check('running bundle skipped', skip?.status === 'failed', JSON.stringify(skip));
+check('skip explains itself', /正在运行/.test(skip?.message ?? ''), skip?.message);
+check('skip touches no switch', calls.filter((c) => c[0] === 'setBundleEnabled').length === 0, JSON.stringify(calls));
+
+// 4. with allowDisable: off → update → on, in that order
+calls.length = 0;
+await call('POST', '/api/batch-update/update', { names: ['alpha'], allowDisable: true });
+snap = await waitIdle('allowed round');
+const done = snap.results.find((result) => result.name === 'alpha');
+const order = calls.filter((c) => c[0] === 'setBundleEnabled' || c[0] === 'updateBundle');
+check('allowed update succeeded', done?.status === 'ok', JSON.stringify(done));
+check(
+  'disabled, updated, re-enabled in order',
+  order.map((c) => (c[0] === 'setBundleEnabled' ? String(c[2]) : 'update')).join('>') === 'false>update>true',
+  JSON.stringify(order),
+);
+check('nothing left disabled', snap.update.disabledNames.length === 0);
+check('all bundles enabled afterwards', bundles.every((bundle) => bundle.enabled !== false));
+
+// 5. an idle bundle never triggers the off/on dance
+calls.length = 0;
+await call('POST', '/api/batch-update/update', { names: ['delta'], allowDisable: true });
+snap = await waitIdle('idle round');
+check('idle bundle updated without switching', calls.filter((c) => c[0] === 'setBundleEnabled').length === 0, JSON.stringify(calls));
+check('idle bundle result ok', snap.results.find((r) => r.name === 'delta')?.status === 'ok');
+
+// 6. if the update itself fails, the plugin still comes back on
+loaderEntries = [{ options: { id: 'entry-beta', name: 'beta' }, fiber: { uid: 2 } }];
+const failing = pluginManager.updateBundle;
+pluginManager.updateBundle = async (name, version, options) => {
+  calls.push(['updateBundle', name, version]);
+  throw new Error('安装过程出错，已自动回滚');
+};
+calls.length = 0;
+await call('POST', '/api/batch-update/update', { names: ['beta'], allowDisable: true });
+snap = await waitIdle('failing round');
+pluginManager.updateBundle = failing;
+const failedOrder = calls.filter((c) => c[0] === 'setBundleEnabled' || c[0] === 'updateBundle');
+check('failed update re-enabled the plugin', failedOrder.map((c) => (c[0] === 'setBundleEnabled' ? String(c[2]) : 'update')).join('>') === 'false>update>true', JSON.stringify(failedOrder));
+check('failed round reports failure', snap.results.find((r) => r.name === 'beta')?.status === 'failed');
+check('failed round cleared the disabled list', snap.update.disabledNames.length === 0);
+
+// 7. the remembered answer is a persisted setting
+answer = await call('POST', '/api/batch-update/settings', { autoDisableInUse: true });
+check('remember answer persists', answer.body.data.settings.autoDisableInUse === true);
+answer = await call('POST', '/api/batch-update/settings', { autoDisableInUse: 'yes' });
+check('non-boolean refused', answer.body.data.settings.autoDisableInUse === true);
+
+const failed = results.filter((result) => !result.ok);
+console.log(`\n${results.length - failed.length}/${results.length} in-use checks passed`);
+if (failed.length > 0) {
+  console.log('FAILED: ' + failed.map((result) => result.name).join('; '));
+  process.exitCode = 1;
+}

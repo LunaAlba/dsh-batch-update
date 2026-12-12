@@ -31,6 +31,8 @@ const DEFAULT_SETTINGS = {
   startupDelaySeconds: 30,
   intervalHours: 0,
   includePrereleases: false,
+  // Asked every time by default; the dialog can remember the answer.
+  autoDisableInUse: false,
   backupKeep: 10,
   backupTrashDays: 7,
 };
@@ -435,6 +437,7 @@ class BatchUpdater {
         current.intervalHours = clampInt(patch.intervalHours, 0, 168, current.intervalHours);
       }
       if (typeof patch.includePrereleases === 'boolean') current.includePrereleases = patch.includePrereleases;
+      if (typeof patch.autoDisableInUse === 'boolean') current.autoDisableInUse = patch.autoDisableInUse;
       if (patch.backupKeep !== undefined) {
         current.backupKeep = clampInt(patch.backupKeep, 0, 200, current.backupKeep);
       }
@@ -840,7 +843,71 @@ class BatchUpdater {
    * Synchronous admission: validates the selection and opens the queue.
    * Returns the queued targets, or null when the request is rejected.
    */
-  beginUpdate(names, { resume = false } = {}) {
+  /**
+   * Loader entries that are actually mounted right now, keyed the way the
+   * manager keys its bundle rows. `null` means "cannot tell" — callers then
+   * assume a row with an entry id is live, which is the conservative guess.
+   */
+  liveEntries() {
+    let loader = null;
+    try {
+      loader = typeof this.ctx.get === 'function' ? this.ctx.get('loader') : null;
+    } catch {
+      loader = null;
+    }
+    if (!loader || typeof loader.entries !== 'function') return null;
+    const live = new Set();
+    try {
+      for (const entry of loader.entries()) {
+        const options = entry?.options;
+        const fiber = entry?.fiber;
+        if (!options || typeof options.id !== 'string') continue;
+        if (!fiber || fiber.uid == null) continue;
+        live.add(options.id + '\u0000' + (options.name ?? ''));
+      }
+    } catch {
+      return null;
+    }
+    return live;
+  }
+
+  /**
+   * Which of these bundles would have to be unplugged before they can be
+   * replaced. Same condition that makes `updateBundle` refuse with
+   * `bundle-in-use`: a row still carried by a mounted loader entry.
+   */
+  async runningPlugins(names) {
+    const manager = this.ctx.pluginManager;
+    const wanted = new Set(Array.isArray(names) ? names : []);
+    if (wanted.size === 0 || !manager || typeof manager.listBundles !== 'function') return [];
+    let bundles = [];
+    try {
+      bundles = await manager.listBundles();
+    } catch {
+      return [];
+    }
+    const live = this.liveEntries();
+    const out = [];
+    for (const bundle of Array.isArray(bundles) ? bundles : []) {
+      if (!bundle || !wanted.has(bundle.name)) continue;
+      const rows = Array.isArray(bundle.rows) ? bundle.rows : [];
+      const hit = rows.filter((row) => {
+        if (!row || typeof row.entryId !== 'string' || row.entryId === '') return false;
+        if (!live) return true;
+        return live.has(row.entryId + '\u0000' + (row.moduleName ?? ''));
+      });
+      if (hit.length > 0) {
+        out.push({
+          name: bundle.name,
+          title: titleOf(bundle),
+          plugins: hit.map((row) => row.moduleName ?? row.entryId).filter(Boolean),
+        });
+      }
+    }
+    return out;
+  }
+
+  beginUpdate(names, { resume = false, allowDisable = false } = {}) {
     if (this.busyUpdate || this.busyCheck) return null;
     if (!this.ctx.pluginManager) return null;
 
@@ -867,6 +934,8 @@ class BatchUpdater {
       interruptReason: null,
       runId: randomUUID(),
       backupId: null,
+      allowDisable: allowDisable === true,
+      disabledNames: [],
     };
     this.results = [];
     this.pending = targets.map((item) => item.name);
@@ -948,6 +1017,20 @@ class BatchUpdater {
         this.persist();
 
         try {
+          // A bundle that is running right now cannot be replaced. Either the
+          // caller agreed to have it unplugged, or this one is skipped without
+          // touching anything.
+          const running = await this.runningPlugins([item.name]);
+          if (running.length > 0) {
+            if (!this.update.allowDisable) throw new NeedsOff(running[0]);
+            this.update.step = 'off';
+            this.persist();
+            const unplugged = await manager.setBundleEnabled(item.name, false);
+            if (unplugged?.application === 'failed') throw new Error('停用失败，可能还有别的插件在用它，已跳过');
+            this.update.disabledNames = this.update.disabledNames.concat(item.name);
+            this.update.step = 'checking';
+            this.persist();
+          }
           const outcome = await this.nativeUpdate(manager, item);
           const payload = outcome?.payload;
           let application = payload?.result?.application ?? 'failed';
@@ -1012,6 +1095,17 @@ class BatchUpdater {
           });
         }
 
+        if (this.update.disabledNames.includes(item.name)) {
+          this.update.step = 'on';
+          this.persist();
+          try {
+            await manager.setBundleEnabled(item.name, true);
+          } catch {
+            /* the safety net in `finally` retries */
+          }
+          this.update.disabledNames = this.update.disabledNames.filter((name) => name !== item.name);
+        }
+
         this.update.done += 1;
         this.update.step = null;
         this.persist();
@@ -1023,6 +1117,15 @@ class BatchUpdater {
         }
       }
     } finally {
+      // Whatever happened, nothing stays unplugged because of this round.
+      for (const name of this.update.disabledNames.slice()) {
+        try {
+          await manager.setBundleEnabled(name, true);
+        } catch {
+          /* the next start re-enables it from the profile manifest */
+        }
+      }
+      this.update.disabledNames = [];
       const cancelled = this.update.cancel;
       this.update.status = cancelled ? 'cancelled' : 'done';
       this.update.finishedAt = nowIso();
@@ -1076,6 +1179,15 @@ class BatchUpdater {
     if (!step || step === this.update.step) return;
     this.update.step = step;
     this.persist();
+  }
+}
+
+/** Thrown when a running bundle needs to be unplugged and the caller did not agree to it. */
+class NeedsOff extends Error {
+  constructor(running) {
+    super('插件正在运行，更新前需要先停用它');
+    this.code = 'needs-off';
+    this.running = running;
   }
 }
 
@@ -1215,6 +1327,16 @@ export function apply(ctx) {
               return send(res, 200, { ok: true, data: { started: true } });
             }
 
+            if (method === 'POST' && route === `${ROUTE}/preflight`) {
+              const body = await readBody(req);
+              const names = Array.isArray(body?.names) ? body.names.filter((name) => typeof name === 'string') : [];
+              const inUse = await center.runningPlugins(names);
+              return send(res, 200, {
+                ok: true,
+                data: { inUse, autoDisable: center.settings.autoDisableInUse === true },
+              });
+            }
+
             if (method === 'POST' && route === `${ROUTE}/update`) {
               const body = await readBody(req);
               if (center.busyUpdate) return send(res, 409, { ok: false, error: { code: 'busy', message: '已经有一轮更新在进行中' } });
@@ -1226,7 +1348,10 @@ export function apply(ctx) {
               if (names.length === 0 && body?.resume !== true) {
                 return send(res, 400, { ok: false, error: { code: 'nothing', message: '没有选中可更新的插件' } });
               }
-              const targets = center.beginUpdate(names, { resume: body?.resume === true });
+              const targets = center.beginUpdate(names, {
+                resume: body?.resume === true,
+                allowDisable: body?.allowDisable === true,
+              });
               if (!targets) return send(res, 409, { ok: false, error: { code: 'nothing', message: '没有可更新的目标' } });
               void center.runUpdate(targets).catch((error) => {
                 try {

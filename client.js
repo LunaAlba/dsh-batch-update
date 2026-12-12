@@ -55,6 +55,8 @@ window.__ModuleLoader__.load({
       stepRemoving: '移除旧版本',
       stepInstalling: '安装新版本',
       stepRestoring: '回滚',
+      stepOff: '正在停用插件',
+      stepOn: '正在恢复插件',
       waiting: '等待',
       working: '更新中',
       doneOk: '已完成',
@@ -73,6 +75,13 @@ window.__ModuleLoader__.load({
       version: '{from} → {to}',
       published: '发布于 {date}',
       upToDateCount: '已是最新：{n} 个',
+      inUseTitle: '这些插件正在运行',
+      inUseIntro: '它们正被 DSH 使用，更新前必须先停用，更新完再自动启用。停用期间它们的功能会暂时中断，更新完成后立即恢复。',
+      inUseRemember: '以后都自动处理，不再询问',
+      inUseCancel: '取消',
+      inUseContinue: '停用并更新',
+      autoDisableInUse: '遇到正在运行的插件时自动处理',
+      autoDisableInUseHint: '开启后不再弹窗询问，更新前自动停用、更新后自动启用。',
       settingsTitle: '自动检查',
       settingsHint: '只做检查，不自动安装。检查在后台进行，不消耗模型调用。',
       checkOnStart: '启动 DSH 后自动检查一次',
@@ -134,6 +143,8 @@ window.__ModuleLoader__.load({
       stepRemoving: 'Removing old version',
       stepInstalling: 'Installing new version',
       stepRestoring: 'Rolling back',
+      stepOff: 'Pausing the plugin',
+      stepOn: 'Bringing the plugin back',
       waiting: 'Waiting',
       working: 'Updating',
       doneOk: 'Done',
@@ -152,6 +163,13 @@ window.__ModuleLoader__.load({
       version: '{from} → {to}',
       published: 'Published {date}',
       upToDateCount: 'Up to date: {n}',
+      inUseTitle: 'These plugins are running',
+      inUseIntro: 'DSH is using them right now, so they have to be unplugged before the update and plugged back in afterwards. Their features pause during the swap and come back as soon as it is done.',
+      inUseRemember: 'Always do this without asking',
+      inUseCancel: 'Cancel',
+      inUseContinue: 'Pause and update',
+      autoDisableInUse: 'Handle running plugins automatically',
+      autoDisableInUseHint: 'When on, no dialog appears: plugins are paused before the update and enabled again afterwards.',
       settingsTitle: 'Automatic checks',
       settingsHint: 'Checks only, never installs. They run in the background and cost no model calls.',
       checkOnStart: 'Check once after DSH starts',
@@ -243,6 +261,14 @@ window.__ModuleLoader__.load({
       '.uc_section{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px}',
       '.uc_sectionTitle{font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-secondary);display:flex;align-items:center;gap:8px}',
       '.uc_field{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:26px}',
+      '.uc_overlay{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:var(--dsw-alias-bg-mask-1);padding:24px}',
+      '.uc_modal{width:min(520px,100%);max-height:80vh;overflow:auto;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-line);border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:10px}',
+      '.uc_modalTitle{font-size:14px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.uc_modalText{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}',
+      '.uc_modalList{margin:0;padding-left:18px;font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);max-height:30vh;overflow:auto}',
+      '.uc_modalWho{margin-left:8px;color:var(--dsw-alias-label-tertiary);font-size:11px}',
+      '.uc_check{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary)}',
+      '.uc_modalActions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}',
       '.uc_fieldLabel{font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);min-width:150px}',
       '.uc_input{height:24px;width:64px;padding:0 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-primary);font-size:12px;font-family:inherit}',
       '.uc_input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}',
@@ -403,6 +429,8 @@ window.__ModuleLoader__.load({
       removing: 'stepRemoving',
       installing: 'stepInstalling',
       restoring: 'stepRestoring',
+      off: 'stepOff',
+      on: 'stepOn',
     };
 
     const BACKUP_REASON_KEY = {
@@ -468,6 +496,8 @@ window.__ModuleLoader__.load({
       const [restarting, setRestarting] = useState(false);
       /** Local copy of the editable settings so a save does not need a full reload. */
       const [form, setForm] = useState(null);
+      /** A pending update that needs running plugins unplugged first. */
+      const [pending, setPending] = useState(null);
 
       const load = useCallback(async () => {
         try {
@@ -569,11 +599,14 @@ window.__ModuleLoader__.load({
         await load();
       }, [load]);
 
-      const startUpdate = useCallback(
-        async (names, resume) => {
+      const sendUpdate = useCallback(
+        async (names, options) => {
+          const resume = options?.resume === true;
+          const allowDisable = options?.allowDisable === true;
           setAction({ busy: 'update', error: null, notice: null });
           try {
-            const answer = await postJSON(API + '/update', resume ? { resume: true } : { names });
+            const body = resume ? { resume: true, allowDisable } : { names, allowDisable };
+            const answer = await postJSON(API + '/update', body);
             if (!answer.ok) setAction({ busy: null, error: answer.error?.message ?? 'update', notice: null });
             else setAction({ busy: null, error: null, notice: null });
           } catch (error) {
@@ -582,6 +615,32 @@ window.__ModuleLoader__.load({
           await load();
         },
         [load],
+      );
+
+      const startUpdate = useCallback(
+        async (names, resume) => {
+          if (resume) {
+            await sendUpdate([], { resume: true });
+            return;
+          }
+          if ((snap?.settings?.autoDisableInUse ?? false) === true) {
+            await sendUpdate(names, { allowDisable: true });
+            return;
+          }
+          let inUse = [];
+          try {
+            const answer = await postJSON(API + '/preflight', { names });
+            if (answer.ok && Array.isArray(answer.data?.inUse)) inUse = answer.data.inUse;
+          } catch {
+            /* when the probe fails, just update the way DSH does by itself */
+          }
+          if (inUse.length === 0) {
+            await sendUpdate(names, {});
+            return;
+          }
+          setPending({ names, inUse, remember: false });
+        },
+        [sendUpdate, snap],
       );
 
       const cancelUpdate = useCallback(async () => {
@@ -610,6 +669,14 @@ window.__ModuleLoader__.load({
         },
         [snap, t],
       );
+
+      const confirmPending = useCallback(async () => {
+        const job = pending;
+        if (!job) return;
+        setPending(null);
+        if (job.remember) await saveSettings({ autoDisableInUse: true });
+        await sendUpdate(job.names, { allowDisable: true });
+      }, [pending, saveSettings, sendUpdate]);
 
       const restoreBackup = useCallback(
         async (entry) => {
@@ -1101,11 +1168,61 @@ window.__ModuleLoader__.load({
               t('includePrereleasesHint'),
             ),
             field(
+              t('autoDisableInUse'),
+              h(Switch, {
+                checked: settings.autoDisableInUse === true,
+                label: t('autoDisableInUse'),
+                onChange: (next) => void saveSettings({ autoDisableInUse: next }),
+              }),
+              t('autoDisableInUseHint'),
+            ),
+            field(
               t('backupKeep'),
               numberInput(settings.backupKeep, 0, 200, (next) => void saveSettings({ backupKeep: next })),
               t('backupKeepHint'),
             ),
             field(t('trashDays'), numberInput(settings.backupTrashDays, 1, 365, (next) => void saveSettings({ backupTrashDays: next }))),
+          ),
+        );
+      }
+
+      if (pending) {
+        children.push(
+          h(
+            'div',
+            { key: 'in-use', className: 'uc_overlay' },
+            h(
+              'div',
+              { className: 'uc_modal', role: 'dialog', 'aria-modal': 'true' },
+              h('div', { className: 'uc_modalTitle' }, t('inUseTitle')),
+              h('div', { className: 'uc_modalText' }, t('inUseIntro')),
+              h(
+                'ul',
+                { className: 'uc_modalList' },
+                ...pending.inUse.map((entry) =>
+                  h('li', { key: entry.name }, h('strong', null, entry.title || entry.name), h('span', { className: 'uc_modalWho' }, Array.isArray(entry.plugins) ? entry.plugins.join('、') : '')),
+                ),
+              ),
+              h(
+                'label',
+                { className: 'uc_check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: pending.remember === true,
+                  onChange: (event) => {
+                    const next = event.target.checked === true;
+                    setPending((prev) => (prev ? { ...prev, remember: next } : prev));
+                  },
+                }),
+                h('span', null, t('inUseRemember')),
+              ),
+              h(
+                'div',
+                { className: 'uc_modalActions' },
+                h('button', { className: 'uc_btn', onClick: () => setPending(null) }, t('inUseCancel')),
+                h('button', { className: 'uc_btn uc_btnPrimary', onClick: () => void confirmPending() }, t('inUseContinue')),
+              ),
+            ),
           ),
         );
       }
