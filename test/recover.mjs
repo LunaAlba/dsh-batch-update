@@ -1,99 +1,102 @@
 /**
- * Offline check for crash recovery.
- * Simulates the state file a killed host leaves behind (update.status=running)
- * and asserts the next boot puts the profile files back to that round's backup.
+ * Offline check for crash recovery (L2).
+ *
+ * A round that never reached its `finally` means the host died mid-install. What
+ * the next boot does depends on one question: is the profile manifest still
+ * readable?
+ *   · readable   → keep what already installed, only say the round was cut short
+ *   · unreadable → put that round's own backup back, atomically
+ * Both paths are asserted here, plus the "backup is gone" case.
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-recover-'));
-process.env.DSH_HOME = home;
-process.env.DSH_PROFILE = ''; delete process.env.DSH_PROFILE;
-
-const profileDir = path.join(home, 'profiles', 'desktop');
-const pluginDir = path.join(home, 'plugin-batch-update');
-const backupId = '20261207-132519-m5lv';
-const backupDir = path.join(pluginDir, 'backups', backupId);
-fs.mkdirSync(profileDir, { recursive: true });
-fs.mkdirSync(backupDir, { recursive: true });
-
 const OLD = {
-  'package.json': '{"name":"desktop","dsh":{"profile":{"bundles":["dsh-orb"]}}}\n',
-  'cordis.patch.yml': '- id: orb\n  name: dsh-orb\n  config: {}\n',
-  'cordis.yml': '[]\n',
+  'package.json': '{"name":"desktop","dependencies":{"alpha":"1.0.0"},"dsh":{"profile":{"bundles":["alpha"]}}}\n',
+  'cordis.patch.yml': '- id: alpha\n  name: alpha\n  config: {}\n',
 };
 const NEW = {
-  'package.json': '{"name":"desktop","dsh":{"profile":{"bundles":["dsh-orb@0.3.2"]}}}\n',
-  'cordis.patch.yml': '- id: orb\n  name: dsh-orb\n  config: {version: "0.3.2"}\n',
-  'cordis.yml': '[]\n',
+  'package.json': '{"name":"desktop","dependencies":{"alpha":"1.1.0"},"dsh":{"profile":{"bundles":["alpha"]}}}\n',
+  'cordis.patch.yml': '- id: alpha\n  name: alpha\n  config: {version: "1.1.0"}\n',
 };
-for (const name of Object.keys(OLD)) {
-  fs.writeFileSync(path.join(backupDir, name), OLD[name]);
-  fs.writeFileSync(path.join(profileDir, name), NEW[name]);
+const backupId = '20261207-132519-m5lv';
+
+function seed({ broken }) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-recover-'));
+  const profileDir = path.join(home, 'profiles', 'desktop');
+  const pluginDir = path.join(home, 'plugin-batch-update');
+  const backupDir = path.join(pluginDir, 'backups', backupId);
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true });
+  for (const name of Object.keys(OLD)) fs.writeFileSync(path.join(backupDir, name), OLD[name]);
+  for (const name of Object.keys(NEW)) {
+    const text = broken && name === 'package.json' ? NEW[name].slice(0, 40) : NEW[name];
+    fs.writeFileSync(path.join(profileDir, name), text);
+  }
+  fs.writeFileSync(
+    path.join(pluginDir, 'state.json'),
+    JSON.stringify(
+      {
+        version: 1,
+        savedAt: '2026-12-07T05:26:42.000Z',
+        settings: {},
+        pending: ['beta'],
+        update: {
+          status: 'running',
+          startedAt: '2026-12-07T05:25:19.780Z',
+          finishedAt: null,
+          current: 'alpha',
+          step: 'installing',
+          done: 1,
+          total: 2,
+          cancel: false,
+          interruptReason: null,
+          runId: 'r1',
+          backupId,
+        },
+        backups: [
+          {
+            id: backupId,
+            at: '2026-12-07T05:25:19.000Z',
+            reason: 'before-update',
+            runId: 'r1',
+            files: Object.fromEntries(Object.keys(OLD).map((name) => [name, { sha256: 'deadbeef', bytes: OLD[name].length }])),
+            bytes: 100,
+            pinned: false,
+            failed: false,
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  return { home, profileDir, pluginDir };
 }
 
-fs.writeFileSync(
-  path.join(pluginDir, 'state.json'),
-  JSON.stringify(
-    {
-      version: 1,
-      savedAt: '2026-12-07T05:26:42.000Z',
-      settings: {},
-      update: {
-        status: 'running',
-        startedAt: '2026-12-07T05:25:19.780Z',
-        finishedAt: null,
-        current: 'dsh-orb',
-        step: 'installing',
-        done: 3,
-        total: 6,
-        cancel: false,
-        interruptReason: null,
-        runId: 'r1',
-        backupId,
+function stubCtx() {
+  return {
+    pluginManager: null,
+    webServer: {
+      register() {
+        return () => {};
       },
-      backups: [
-        {
-          id: backupId,
-          at: '2026-12-07T05:25:19.000Z',
-          reason: 'before-update',
-          runId: 'r1',
-          files: Object.fromEntries(Object.keys(OLD).map((name) => [name, { sha256: 'deadbeef', bytes: OLD[name].length }])),
-          bytes: 100,
-          pinned: false,
-          failed: false,
-        },
-      ],
     },
-    null,
-    2,
-  ),
-);
-
-const { apply } = await import(new URL('../index.js?reload=1', import.meta.url).href);
-
-let state = null;
-const ctx = {
-  webServer: {
-    register() {
+    on() {
       return () => {};
     },
-  },
-  on() {
-    return () => {};
-  },
-  effect(fn) {
-    const dispose = fn();
-    return typeof dispose === 'function' ? dispose : () => {};
-  },
-  pluginManager: null,
-  get(key) {
-    if (key === 'pluginManager') return null;
-    return undefined;
-  },
-};
+    effect(fn) {
+      const dispose = fn();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+    get() {
+      return undefined;
+    },
+  };
+}
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failures = 0;
 const ok = (label, cond, extra) => {
   if (cond) console.log('ok  ' + label);
@@ -103,40 +106,68 @@ const ok = (label, cond, extra) => {
   }
 };
 
-apply(ctx);
-const read = (name) => fs.readFileSync(path.join(profileDir, name), 'utf8');
+async function boot(home, tag) {
+  process.env.DSH_HOME = home;
+  delete process.env.DSH_PROFILE;
+  const { apply } = await import(new URL(`../index.js?recover=${tag}`, import.meta.url).href);
+  apply(stubCtx());
+  await sleep(30);
+}
 
-ok('package.json restored to the pre-round content', read('package.json') === OLD['package.json'], { got: read('package.json') });
-ok('cordis.patch.yml restored', read('cordis.patch.yml') === OLD['cordis.patch.yml']);
-ok('cordis.yml restored', read('cordis.yml') === OLD['cordis.yml']);
+// ── A. profile is readable: nothing gets rolled back ─────────────────────────
+{
+  const { home, profileDir, pluginDir } = seed({ broken: false });
+  await boot(home, 'kept');
+  const read = (name) => fs.readFileSync(path.join(profileDir, name), 'utf8');
+  ok('A readable profile keeps the files that already installed', read('package.json') === NEW['package.json'], { got: read('package.json') });
+  ok('A cordis.patch.yml untouched', read('cordis.patch.yml') === NEW['cordis.patch.yml']);
+  const disk = JSON.parse(fs.readFileSync(path.join(pluginDir, 'state.json'), 'utf8'));
+  ok('A round marked interrupted', disk.update?.status === 'interrupted', disk.update);
+  ok('A recovery ledger cleared', disk.recovery === null, disk.recovery);
+  const outcome = disk.lastAutoRecover?.code;
+  ok('A outcome says it kept the state', outcome === 'kept', disk.lastAutoRecover);
+  ok('A reason says no rollback happened', /没有回退/.test(disk.update?.interruptReason ?? ''), disk.update?.interruptReason);
+  ok('A reason names the plugin that was in flight', /alpha/.test(disk.update?.interruptReason ?? ''), disk.update?.interruptReason);
+  ok('A run recorded as seen', Array.isArray(disk.recoveredRuns) && disk.recoveredRuns.includes('r1'), disk.recoveredRuns);
+  const leftovers = fs.readdirSync(profileDir).filter((name) => name.includes('.tmp') || name.includes('.batchupdate-'));
+  ok('A no temp file left behind', leftovers.length === 0, leftovers);
+}
 
-const disk = JSON.parse(fs.readFileSync(path.join(pluginDir, 'state.json'), 'utf8'));
-ok('round marked interrupted', disk.update?.status === 'interrupted', disk.update);
-ok('recovery ledger cleared', disk.recovery === null, disk.recovery);
-ok('run recorded as recovered', Array.isArray(disk.recoveredRuns) && disk.recoveredRuns.includes('r1'), disk.recoveredRuns);
-ok('interrupt reason names the plugin and the rollback', /dsh-orb/.test(disk.update?.interruptReason ?? '') && /回滚/.test(disk.update?.interruptReason ?? ''), disk.update?.interruptReason);
-ok('auto recover outcome persisted', disk.lastAutoRecover?.code === 'ok', disk.lastAutoRecover);
+// ── B. profile is unreadable: roll that round back ───────────────────────────
+{
+  const { home, profileDir, pluginDir } = seed({ broken: true });
+  await boot(home, 'broken');
+  const read = (name) => fs.readFileSync(path.join(profileDir, name), 'utf8');
+  ok('B broken manifest restored to the pre-round content', read('package.json') === OLD['package.json'], { got: read('package.json') });
+  ok('B cordis.patch.yml restored too', read('cordis.patch.yml') === OLD['cordis.patch.yml']);
+  const disk = JSON.parse(fs.readFileSync(path.join(pluginDir, 'state.json'), 'utf8'));
+  ok('B outcome says it rolled back', disk.lastAutoRecover?.code === 'ok', disk.lastAutoRecover);
+  ok('B reason explains the damage', /损坏/.test(disk.update?.interruptReason ?? '') && /回滚/.test(disk.update?.interruptReason ?? ''), disk.update?.interruptReason);
+  ok('B restore recorded as automatic', disk.lastRestore?.auto === true, disk.lastRestore);
+  const leftovers = fs.readdirSync(profileDir).filter((name) => name.includes('.tmp') || name.includes('.batchupdate-'));
+  ok('B no temp file left behind', leftovers.length === 0, leftovers);
 
-// Second boot: nothing left to recover, files must stay untouched.
-fs.writeFileSync(path.join(profileDir, 'package.json'), '{"name":"desktop","touched":"after"}\n');
-apply(ctx);
-ok('second boot does not roll back again', JSON.parse(read('package.json')).touched === 'after', { got: read('package.json') });
+  // Second boot: the ledger is consumed, files must stay as they are now.
+  fs.writeFileSync(path.join(profileDir, 'package.json'), '{"name":"desktop","touched":"after"}\n');
+  await boot(home, 'broken2');
+  ok('B second boot does not roll back again', JSON.parse(read('package.json')).touched === 'after', { got: read('package.json') });
+}
 
-// A crashed round whose backup is gone: keep the notice, do not crash.
-const home2 = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-recover2-'));
-process.env.DSH_HOME = home2;
-fs.mkdirSync(path.join(home2, 'profiles', 'desktop'), { recursive: true });
-fs.mkdirSync(path.join(home2, 'plugin-batch-update'), { recursive: true });
-fs.writeFileSync(path.join(home2, 'profiles', 'desktop', 'package.json'), '{"name":"desktop"}\n');
-fs.writeFileSync(
-  path.join(home2, 'plugin-batch-update', 'state.json'),
-  JSON.stringify({ version: 1, update: { status: 'running', runId: 'r2', backupId: 'gone', current: 'x', startedAt: '2026-12-07T00:00:00.000Z' }, backups: [] }),
-);
-const { apply: apply2 } = await import(new URL('../index.js?reload=2', import.meta.url).href);
-apply2(ctx);
-const disk2 = JSON.parse(fs.readFileSync(path.join(home2, 'plugin-batch-update', 'state.json'), 'utf8'));
-ok('missing backup handled without throwing', disk2.lastAutoRecover?.code === 'no-backup', disk2.lastAutoRecover);
-ok('missing backup still explains itself', /备份已经不在了/.test(disk2.update?.interruptReason ?? ''), disk2.update?.interruptReason);
+// ── C. the round's backup is gone: explain, never crash ──────────────────────
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-recover3-'));
+  fs.mkdirSync(path.join(home, 'profiles', 'desktop'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'plugin-batch-update'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'profiles', 'desktop', 'package.json'), '{"name":"desktop"}\n');
+  fs.writeFileSync(
+    path.join(home, 'plugin-batch-update', 'state.json'),
+    JSON.stringify({ version: 1, update: { status: 'running', runId: 'r2', backupId: 'gone', current: 'x', startedAt: '2026-12-07T00:00:00.000Z' }, backups: [] }),
+  );
+  await boot(home, 'gone');
+  const disk = JSON.parse(fs.readFileSync(path.join(home, 'plugin-batch-update', 'state.json'), 'utf8'));
+  ok('C missing backup handled without throwing', disk.lastAutoRecover?.code === 'no-backup', disk.lastAutoRecover);
+  ok('C missing backup still explains itself', /备份已经不在了/.test(disk.update?.interruptReason ?? ''), disk.update?.interruptReason);
+}
 
 console.log(failures === 0 ? '\nall recovery checks passed' : `\n${failures} recovery check(s) failed`);
 process.exitCode = failures === 0 ? 0 : 1;

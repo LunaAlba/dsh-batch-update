@@ -690,13 +690,25 @@ class BatchUpdater {
       return this.lastAutoRecover;
     }
     // No before-restore snapshot here: the state we leave behind is the crash itself.
-    const { restored, missing } = this.copyFilesIntoProfile(this.backupDir(recovery.backupId), Object.keys(backup.files ?? {}));
-    this.recoveredRuns = [...this.recoveredRuns, recovery.runId].slice(-50);
     const when = recovery.startedAt ?? recovery.at;
     const where = recovery.current ? `更新「${recovery.current}」时` : '结束前';
+    const health = this.verifyProfile();
+    if (health.ok) {
+      // The round stopped, the profile did not. Keep what did install; only say so.
+      this.recoveredRuns = [...this.recoveredRuns, recovery.runId].slice(-50);
+      this.update.status = 'interrupted';
+      this.update.finishedAt = this.update.finishedAt ?? nowIso();
+      this.update.interruptReason = `上一轮更新在 ${where}被中断（${when}）；检查过 profile，文件是好的，所以没有回退——已装好的插件保持原样，剩下的可以点「继续更新」补完`;
+      this.lastAutoRecover = { code: 'kept', backupId: recovery.backupId, at: nowIso() };
+      this.recovery = null;
+      this.persist();
+      return this.lastAutoRecover;
+    }
+    const { restored, missing } = this.copyFilesIntoProfile(this.backupDir(recovery.backupId), Object.keys(backup.files ?? {}));
+    this.recoveredRuns = [...this.recoveredRuns, recovery.runId].slice(-50);
     this.update.status = 'interrupted';
     this.update.finishedAt = this.update.finishedAt ?? nowIso();
-    this.update.interruptReason = `上一轮更新在 ${where}被中断（${when}），已自动回滚到更新前，DSH 可以正常启动；可点「继续更新」重试`;
+    this.update.interruptReason = `上一轮更新在 ${where}被中断（${when}），profile 文件已损坏（${health.problems.join('；')}），已自动回滚到更新前；可点「继续更新」重试`;
     this.lastRestore = { at: nowIso(), backupId: recovery.backupId, restored, missing, auto: true };
     this.lastAutoRecover = { code: missing.length > 0 ? 'partial' : 'ok', backupId: recovery.backupId, restored, missing, at: nowIso() };
     this.recovery = null;
@@ -1125,8 +1137,8 @@ export function apply(ctx) {
   if (center.recovery) {
     try {
       const outcome = center.autoRecover();
-      if (outcome && (outcome.code === 'ok' || outcome.code === 'partial')) {
-        console.warn('[dsh-batch-update] previous round was cut short; rolled the profile back to backup ' + outcome.backupId);
+      if (outcome && (outcome.code === 'ok' || outcome.code === 'partial' || outcome.code === 'kept')) {
+        console.warn('[dsh-batch-update] previous round was cut short; recovery outcome: ' + outcome.code);
         // The list on disk describes the round that just got rolled back; re-read it.
         const timer = setTimeout(() => {
           try {
