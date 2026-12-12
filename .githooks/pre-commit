@@ -1,0 +1,25 @@
+#!/bin/sh
+# 提交作者守卫：作者邮箱必须是 LunaAlba 的 noreply 地址。
+#
+# 为什么要有它：agent 在 DSH 里的会话名是 `lead`，很容易顺手
+# `git commit -c user.name="lead" -c user.email="lead@local"`。`-c` 会盖掉
+# 全局配置，这类提交一旦推上去，GitHub 仓库侧栏的 Contributors 就会多出一个
+# 无链接的陌生名字（2026-12-12 已经发生过一次，只能靠删库重建收回）。
+#
+# 开关：`git config core.hooksPath .githooks`（每个 clone 设一次）。
+
+want="LunaAlba@users.noreply.github.com"
+got=$(git var GIT_AUTHOR_IDENT | sed -e 's/^.*<//' -e 's/>.*$//')
+
+if [ "$got" != "$want" ]; then
+  echo "" >&2
+  echo "提交作者是 <$got>，不是 <$want>。" >&2
+  echo "这会在 GitHub 仓库侧栏里添一个陌生贡献者，事后只能删库重建。" >&2
+  echo "去掉 git commit 里的 -c user.name / -c user.email，用全局配置即可：" >&2
+  echo "  git config --global user.name  LunaAlba" >&2
+  echo "  git config --global user.email $want" >&2
+  echo "" >&2
+  exit 1
+fi
+
+exit 0
