@@ -860,11 +860,14 @@ class BatchUpdater {
     const names = new Set();
     try {
       for (const entry of loader.entries()) {
-        const options = entry?.options;
         const fiber = entry?.fiber;
-        if (!options || !fiber || fiber.uid == null) continue;
-        if (typeof options.id === 'string' && options.id !== '') ids.add(options.id);
-        if (typeof options.name === 'string' && options.name !== '') names.add(options.name);
+        if (!fiber || fiber.uid == null) continue;
+        // `entry.id` is the tree-qualified id the manager quotes back as
+        // row.entryId (`include:<rowId>`), not the bare `options.id`.
+        const id = entry.id;
+        if (typeof id === 'string' && id !== '') ids.add(id);
+        const name = entry?.options?.name;
+        if (typeof name === 'string' && name !== '') names.add(name);
       }
     } catch {
       return null;
@@ -1405,9 +1408,9 @@ export function apply(ctx) {
                 ok: true,
                 data: {
                   loaderReadable: live !== null,
-                  liveEntryIds: live ? [...live.ids].slice(0, 40) : [],
-                  liveNames: live ? [...live.names].slice(0, 40) : [],
-                  bundles: (Array.isArray(bundles) ? bundles : []).slice(0, 40).map((bundle) => ({
+                  liveEntryIds: live ? [...live.ids].slice(0, 400) : [],
+                  liveNames: live ? [...live.names].slice(0, 400) : [],
+                  bundles: (Array.isArray(bundles) ? bundles : []).slice(0, 400).map((bundle) => ({
                     name: bundle?.name,
                     enabled: bundle?.enabled,
                     rows: (Array.isArray(bundle?.rows) ? bundle.rows : []).slice(0, 12).map((row) => normaliseRow(row)),

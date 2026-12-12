@@ -57,8 +57,8 @@ const calls = [];
 let progressListener = null;
 /** Which loader entries exist; `beta`'s entry exists but has no mounted fiber. */
 let loaderEntries = [
-  { options: { id: 'include:alpha#0', name: 'alpha' }, fiber: { uid: 1 } },
-  { options: { id: 'include:beta#0', name: 'beta' }, fiber: null },
+  { id: 'include:alpha#0', options: { name: 'alpha' }, fiber: { uid: 1 } },
+  { id: 'include:beta#0', options: { name: 'beta' }, fiber: null },
 ];
 
 const pluginManager = {
@@ -223,7 +223,7 @@ check('idle bundle updated without switching', calls.filter((c) => c[0] === 'set
 check('idle bundle result ok', snap.results.find((r) => r.name === 'delta')?.status === 'ok');
 
 // 6. if the update itself fails, the plugin still comes back on
-loaderEntries = [{ options: { id: 'include:beta#0', name: 'beta' }, fiber: { uid: 2 } }];
+loaderEntries = [{ id: 'include:beta#0', options: { name: 'beta' }, fiber: { uid: 2 } }];
 const failing = pluginManager.updateBundle;
 pluginManager.updateBundle = async (name, version, options) => {
   calls.push(['updateBundle', name, version]);
@@ -241,7 +241,7 @@ check('failed round cleared the disabled list', snap.update.disabledNames.length
 // 7. the remembered answer is a persisted setting
 answer = await call('POST', '/api/batch-update/settings', { autoDisableInUse: true });
 // 8. the id alone is enough: a mounted entry whose name differs still blocks
-loaderEntries = [{ options: { id: 'include:delta#0', name: 'delta-alias' }, fiber: { uid: 7 } }];
+loaderEntries = [{ id: 'include:delta#0', options: { name: 'delta-alias' }, fiber: { uid: 7 } }];
 bundles[2].rows = [{ rowId: 'delta#0', moduleName: 'delta', entryId: 'include:delta#0' }];
 answer = await call('POST', '/api/batch-update/preflight', { names: ['delta'] });
 check('entry id alone marks a row live', answer.body.data.inUse.map((e) => e.name).join(',') === 'delta', JSON.stringify(answer.body.data));
