@@ -216,6 +216,14 @@ ok('restart-required retried by reload', calls.some((c) => c[0] === 'setBundleEn
 ok('epsilon ended applied', epsilon && epsilon.status === 'ok' && epsilon.message === '已重新加载生效', epsilon);
 ok('same backup reused for identical files', snap.backups.length === 1, snap.backups.length);
 
+// 4b. a fresh check starts from a clean slate: last round's outcomes must not
+// decorate the new list (regression: an updated plugin showed a stale 已完成 tag
+// next to its next available version).
+await call('POST', '/api/batch-update/check', {});
+snap = await waitFor((s) => s.check.status === 'done', 'fresh check done');
+ok('fresh check clears stale results', snap.results.length === 0, snap.results);
+ok('fresh check still lists the outdated plugins', snap.items.length > 0, snap.items.length);
+
 // 5. restore writes files back and records it
 fs.writeFileSync(path.join(profileDir, 'package.json'), '{"name":"broken"}\n', 'utf8');
 const restore = await call('POST', '/api/batch-update/backup/restore', { id: snap.backups[0].id });

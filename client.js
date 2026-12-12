@@ -510,13 +510,20 @@ window.__ModuleLoader__.load({
       const check = snap?.check ?? { status: 'idle' };
       const update = snap?.update ?? { status: 'idle' };
       const items = useMemo(() => (Array.isArray(snap?.items) ? snap.items : []), [snap]);
+      const freshResults = useMemo(() => {
+        const since = snap?.check?.startedAt ? Date.parse(snap.check.startedAt) : 0;
+        return (Array.isArray(snap?.results) ? snap.results : []).filter((result) => {
+          if (!result || !result.name) return false;
+          if (!since) return true;
+          const at = result.at ? Date.parse(result.at) : 0;
+          return !at || at >= since;
+        });
+      }, [snap]);
       const results = useMemo(() => {
         const map = new Map();
-        for (const result of Array.isArray(snap?.results) ? snap.results : []) {
-          if (result && result.name) map.set(result.name, result);
-        }
+        for (const result of freshResults) map.set(result.name, result);
         return map;
-      }, [snap]);
+      }, [freshResults]);
       const settings = form ?? snap?.settings ?? null;
 
       useEffect(() => {
@@ -707,13 +714,13 @@ window.__ModuleLoader__.load({
 
       const summary = useMemo(() => {
         if (!snap || update.status === 'running' || update.status === 'idle') return null;
-        const list = Array.isArray(snap.results) ? snap.results : [];
+        const list = freshResults;
         if (list.length === 0) return null;
         const ok = list.filter((result) => result.status === 'ok').length;
         const restart = list.filter((result) => result.status === 'restart').length;
         const failed = list.filter((result) => result.status === 'failed' || result.status === 'warn').length;
         return { ok, restart, failed };
-      }, [snap, update.status]);
+      }, [snap, update.status, freshResults]);
 
       const headerMeta = snap?.lastCheckAt ? t('lastCheck', { time: formatTime(snap.lastCheckAt, lang) }) : t('never');
       const progressTotal = update.status === 'running' ? Math.max(update.total ?? 0, 1) : 1;

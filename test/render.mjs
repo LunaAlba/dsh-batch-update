@@ -299,6 +299,22 @@ check('restart outcome labelled', body.includes('需重启'));
 check('failure reason printed under the row', body.includes('已自动回滚到原版本'));
 check('summary line present', body.includes('成功') && body.includes('失败'));
 
+// ── 4b. last round's outcome must not decorate a fresh list (regression) ────
+// Reported symptom: a plugin that had already been updated kept a stale 已完成
+// tag on its row even after a new check found a newer version for it.
+snapshotBody = {
+  ok: true,
+  data: {
+    ...base,
+    check: { status: 'done', startedAt: '2026-12-07T05:05:00.000Z', finishedAt: '2026-12-07T05:05:30.000Z', scanned: 19, total: 19, error: null },
+    update: { status: 'done', done: 1, total: 1, current: null, step: null, runId: 'run-old' },
+    results: [{ name: 'dsh-orb', title: 'dsh-orb', from: '0.2.0', to: '0.3.1', status: 'ok', at: '2026-12-07T04:00:00.000Z', message: null }],
+  },
+};
+view = await renderPage({ t: (key) => key, close: () => {} });
+body = text(view);
+check('stale result does not replace the version arrow', body.includes('0.3.1') && body.includes('→') && !body.includes('已完成'), body.slice(0, 120));
+
 // ── 5. interrupted queue offers resume ──────────────────────────────────────
 snapshotBody = {
   ok: true,

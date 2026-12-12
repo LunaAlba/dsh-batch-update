@@ -624,6 +624,11 @@ class BatchUpdater {
     this.items = [];
     this.skipped = [];
     this.upToDate = 0;
+    // A new check re-answers "what is outdated now", so the previous round's
+    // per-plugin outcomes must not decorate the fresh list (they used to linger as
+    // a stale 已完成 tag on a plugin that had just shown a new version). The round
+    // itself stays in history, where it belongs.
+    this.results = [];
     this.persist();
 
     try {
