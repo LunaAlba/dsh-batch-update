@@ -166,6 +166,8 @@ async function waitIdle(label, timeoutMs = 8000) {
   throw new Error('timeout waiting for ' + label);
 }
 
+// The round re-checks by itself and empties ; the outcome lives in lastRound.
+const resultsOf = (state) => (state.lastRound?.results ?? []).concat(state.results);
 const results = [];
 function check(name, ok, detail) {
   results.push({ name, ok, detail });
@@ -195,7 +197,7 @@ check('preflight carries plugin names', (answer.body.data.inUse[0]?.plugins ?? [
 calls.length = 0;
 await call('POST', '/api/batch-update/update', { names: ['alpha'] });
 snap = await waitIdle('skip round');
-const skip = snap.results.find((result) => result.name === 'alpha');
+const skip = resultsOf(snap).find((result) => result.name === 'alpha');
 check('running bundle skipped', skip?.status === 'failed', JSON.stringify(skip));
 check('skip explains itself', /正在运行/.test(skip?.message ?? ''), skip?.message);
 check('skip touches no switch', calls.filter((c) => c[0] === 'setBundleEnabled').length === 0, JSON.stringify(calls));
@@ -204,7 +206,7 @@ check('skip touches no switch', calls.filter((c) => c[0] === 'setBundleEnabled')
 calls.length = 0;
 await call('POST', '/api/batch-update/update', { names: ['alpha'], allowDisable: true });
 snap = await waitIdle('allowed round');
-const done = snap.results.find((result) => result.name === 'alpha');
+const done = resultsOf(snap).find((result) => result.name === 'alpha');
 const order = calls.filter((c) => c[0] === 'setBundleEnabled' || c[0] === 'updateBundle');
 check('allowed update succeeded', done?.status === 'ok', JSON.stringify(done));
 check(
@@ -220,7 +222,7 @@ calls.length = 0;
 await call('POST', '/api/batch-update/update', { names: ['delta'], allowDisable: true });
 snap = await waitIdle('idle round');
 check('idle bundle updated without switching', calls.filter((c) => c[0] === 'setBundleEnabled').length === 0, JSON.stringify(calls));
-check('idle bundle result ok', snap.results.find((r) => r.name === 'delta')?.status === 'ok');
+check('idle bundle result ok', resultsOf(snap).find((r) => r.name === 'delta')?.status === 'ok');
 
 // 6. if the update itself fails, the plugin still comes back on
 loaderEntries = [{ id: 'include:beta#0', options: { name: 'beta' }, fiber: { uid: 2 } }];
@@ -235,7 +237,7 @@ snap = await waitIdle('failing round');
 pluginManager.updateBundle = failing;
 const failedOrder = calls.filter((c) => c[0] === 'setBundleEnabled' || c[0] === 'updateBundle');
 check('failed update re-enabled the plugin', failedOrder.map((c) => (c[0] === 'setBundleEnabled' ? String(c[2]) : 'update')).join('>') === 'false>update>true', JSON.stringify(failedOrder));
-check('failed round reports failure', snap.results.find((r) => r.name === 'beta')?.status === 'failed');
+check('failed round reports failure', resultsOf(snap).find((r) => r.name === 'beta')?.status === 'failed');
 check('failed round cleared the disabled list', snap.update.disabledNames.length === 0);
 
 // 7. the remembered answer is a persisted setting

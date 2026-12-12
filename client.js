@@ -75,6 +75,9 @@ window.__ModuleLoader__.load({
       version: '{from} → {to}',
       published: '发布于 {date}',
       upToDateCount: '已是最新：{n} 个',
+      unfinishedTitle: '本轮未更新（{n} 个）',
+      unfinishedAll: '这轮没更新成功的插件都在下面，重新检查后再选。',
+      unfinishedReason: '这轮没更新成功',
       inUseTitle: '这些插件正在运行',
       inUseIntro: '它们正被 DSH 使用，更新前必须先停用，更新完再自动启用。停用期间它们的功能会暂时中断，更新完成后立即恢复。',
       inUseRemember: '以后都自动处理，不再询问',
@@ -163,6 +166,9 @@ window.__ModuleLoader__.load({
       version: '{from} → {to}',
       published: 'Published {date}',
       upToDateCount: 'Up to date: {n}',
+      unfinishedTitle: 'Not updated this round ({n})',
+      unfinishedAll: 'The plugins this round could not finish are listed below; check again before picking them.',
+      unfinishedReason: 'This round could not update it',
       inUseTitle: 'These plugins are running',
       inUseIntro: 'DSH is using them right now, so they have to be unplugged before the update and plugged back in afterwards. Their features pause during the swap and come back as soon as it is done.',
       inUseRemember: 'Always do this without asking',
@@ -256,6 +262,9 @@ window.__ModuleLoader__.load({
       '.uc_skipped{display:flex;flex-direction:column;gap:2px}',
       '.uc_skipRow{display:flex;align-items:baseline;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);padding:4px 2px}',
       '.uc_skipName{color:var(--dsw-alias-label-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40%}',
+      '.uc_unfinished{display:flex;flex-direction:column;gap:2px;margin-top:10px;padding-top:10px;border-top:1px solid var(--dsw-alias-border-l1)}',
+      '.uc_unfinishedTitle{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);padding:2px 2px 4px}',
+      '.uc_unfinished .uc_hint{flex:1 1 auto;min-width:0}',
       '.uc_foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:2px}',
       '.uc_hint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
       '.uc_section{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px}',
@@ -438,6 +447,14 @@ window.__ModuleLoader__.load({
       'before-restore': 'backupReasonRestore',
     };
 
+    /** How a round outcome reads in a tag: label key and tag class, one source. */
+    const RESULT_TAG = {
+      ok: { label: 'doneOk', className: 'uc_tag uc_tagOk' },
+      restart: { label: 'tagRestart', className: 'uc_tag uc_tagWarn' },
+      warn: { label: 'tagWarn', className: 'uc_tag uc_tagWarn' },
+      failed: { label: 'tagFailed', className: 'uc_tag uc_tagFail' },
+    };
+
     function Row(props) {
       const { item, checked, disabled, onToggle, t, lang, live } = props;
       const title = resolveText(item.title, lang) || item.name;
@@ -447,10 +464,8 @@ window.__ModuleLoader__.load({
       } else if (live && live.phase === 'waiting') {
         side.push(h('span', { key: 'wait', className: 'uc_tag' }, t('waiting')));
       } else if (live && live.result) {
-        const result = live.result;
-        const label = result.status === 'ok' ? t('doneOk') : result.status === 'restart' ? t('tagRestart') : result.status === 'warn' ? t('tagWarn') : t('tagFailed');
-        const className = result.status === 'ok' ? 'uc_tag uc_tagOk' : result.status === 'restart' ? 'uc_tag uc_tagWarn' : result.status === 'warn' ? 'uc_tag uc_tagWarn' : 'uc_tag uc_tagFail';
-        side.push(h('span', { key: 'res', className }, label));
+        const tag = RESULT_TAG[live.result.status] ?? RESULT_TAG.failed;
+        side.push(h('span', { key: 'res', className: tag.className }, t(tag.label)));
       } else {
         side.push(h('span', { key: 'ver', className: 'uc_ver' }, h('span', null, item.from), ' → ', h('b', null, item.to)));
       }
@@ -540,6 +555,14 @@ window.__ModuleLoader__.load({
       const check = snap?.check ?? { status: 'idle' };
       const update = snap?.update ?? { status: 'idle' };
       const items = useMemo(() => (Array.isArray(snap?.items) ? snap.items : []), [snap]);
+      // Rows the last round could not finish: they leave the selectable list and show
+      // up at the bottom with the reason. Pressing 检查 is what clears them.
+      const unfinished = useMemo(() => {
+        const list = snap?.lastRound && Array.isArray(snap.lastRound.results) ? snap.lastRound.results : [];
+        return list.filter((entry) => entry && entry.name && entry.status && entry.status !== 'ok');
+      }, [snap]);
+      const unfinishedNames = useMemo(() => new Set(unfinished.map((entry) => entry.name)), [unfinished]);
+      const selectable = useMemo(() => items.filter((item) => !unfinishedNames.has(item.name)), [items, unfinishedNames]);
       const freshResults = useMemo(() => {
         const since = snap?.check?.startedAt ? Date.parse(snap.check.startedAt) : 0;
         return (Array.isArray(snap?.results) ? snap.results : []).filter((result) => {
@@ -554,6 +577,13 @@ window.__ModuleLoader__.load({
         for (const result of freshResults) map.set(result.name, result);
         return map;
       }, [freshResults]);
+      /** The last finished round's outcomes by name; outlives the auto re-check. */
+      const roundResults = useMemo(() => {
+        const map = new Map();
+        const list = snap?.lastRound && Array.isArray(snap.lastRound.results) ? snap.lastRound.results : [];
+        for (const entry of list) if (entry && entry.name) map.set(entry.name, entry);
+        return map;
+      }, [snap]);
       const settings = form ?? snap?.settings ?? null;
 
       useEffect(() => {
@@ -570,7 +600,7 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer);
       }, [busy, load]);
 
-      const chosen = useMemo(() => items.filter((item) => selected.has(item.name)), [items, selected]);
+      const chosen = useMemo(() => selectable.filter((item) => selected.has(item.name)), [selectable, selected]);
       const toggle = useCallback((name) => {
         setSelected((prev) => {
           const next = new Set(prev);
@@ -579,13 +609,13 @@ window.__ModuleLoader__.load({
           return next;
         });
       }, []);
-      const allSelected = items.length > 0 && items.every((item) => selected.has(item.name));
+      const allSelected = selectable.length > 0 && selectable.every((item) => selected.has(item.name));
       const toggleAll = useCallback(() => {
         setSelected((prev) => {
-          const every = items.length > 0 && items.every((item) => prev.has(item.name));
-          return every ? new Set() : new Set(items.map((item) => item.name));
+          const every = selectable.length > 0 && selectable.every((item) => prev.has(item.name));
+          return every ? new Set() : new Set(selectable.map((item) => item.name));
         });
-      }, [items]);
+      }, [selectable]);
 
       const startCheck = useCallback(async () => {
         setAction({ busy: 'check', error: null, notice: null });
@@ -757,7 +787,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!snap) return;
         setSelected((prev) => {
-          const names = new Set(items.map((item) => item.name));
+          const names = new Set(selectable.map((item) => item.name));
           let changed = false;
           const next = new Set();
           for (const name of prev) {
@@ -766,7 +796,7 @@ window.__ModuleLoader__.load({
           }
           return changed ? next : prev;
         });
-      }, [snap, items]);
+      }, [snap, selectable]);
 
       const liveFor = (item) => {
         if (update.status === 'running') {
@@ -775,19 +805,21 @@ window.__ModuleLoader__.load({
           if (Array.isArray(snap?.pending) && snap.pending.includes(item.name)) return { phase: 'waiting' };
           return { phase: 'idle' };
         }
-        const result = results.get(item.name);
+        const result = results.get(item.name) ?? roundResults.get(item.name);
         return result ? { phase: 'done', result } : null;
       };
 
       const summary = useMemo(() => {
         if (!snap || update.status === 'running' || update.status === 'idle') return null;
-        const list = freshResults;
+        // After a round the auto re-check empties `results`, so the round's own counts
+        // come from lastRound — otherwise the summary flickers away in the same second.
+        const list = update.status === 'done' && roundResults.size > 0 ? [...roundResults.values()] : freshResults;
         if (list.length === 0) return null;
         const ok = list.filter((result) => result.status === 'ok').length;
         const restart = list.filter((result) => result.status === 'restart').length;
         const failed = list.filter((result) => result.status === 'failed' || result.status === 'warn').length;
         return { ok, restart, failed };
-      }, [snap, update.status, freshResults]);
+      }, [snap, update.status, freshResults, roundResults]);
 
       const headerMeta = snap?.lastCheckAt ? t('lastCheck', { time: formatTime(snap.lastCheckAt, lang) }) : t('never');
       const progressTotal = update.status === 'running' ? Math.max(update.total ?? 0, 1) : 1;
@@ -883,8 +915,10 @@ window.__ModuleLoader__.load({
         children.push(h('div', { key: 'loading', className: 'uc_empty' }, '…'));
       } else if (items.length === 0) {
         children.push(h('div', { key: 'empty', className: 'uc_empty' }, check.status === 'done' ? t('uptodate') : t('emptyHint')));
+      } else if (selectable.length === 0) {
+        children.push(h('div', { key: 'empty', className: 'uc_empty' }, t('unfinishedAll')));
       } else {
-        const rows = items.map((item) => {
+        const rows = selectable.map((item) => {
           const live = liveFor(item);
           const done = live && live.result;
           const disabled = busy || (!!done && update.status !== 'running');
@@ -900,6 +934,30 @@ window.__ModuleLoader__.load({
           });
         });
         children.push(h('div', { key: 'list', className: 'uc_list' }, rows));
+      }
+
+      // What the last round could not finish: reason first, no checkbox, out of the way.
+      if (snap && unfinished.length > 0) {
+        children.push(
+          h(
+            'div',
+            { key: 'unfinished', className: 'uc_unfinished' },
+            h('div', { className: 'uc_unfinishedTitle' }, t('unfinishedTitle', { n: unfinished.length })),
+            unfinished.map((entry) => {
+              const tag = RESULT_TAG[entry.status] ?? RESULT_TAG.failed;
+              const source = items.find((item) => item.name === entry.name);
+              const title = resolveText(source && source.title, lang) || resolveText(entry.title, lang) || entry.name;
+              const reason = entry.message || (entry.status === 'restart' ? t('restartHint') : t('unfinishedReason'));
+              return h(
+                'div',
+                { key: entry.name, className: 'uc_skipRow' },
+                h('span', { className: tag.className }, t(tag.label)),
+                h('span', { className: 'uc_skipName', title }, title),
+                h('span', { className: 'uc_hint' }, reason),
+              );
+            }),
+          ),
+        );
       }
 
       // footnotes: how many were already newest, plus what was skipped

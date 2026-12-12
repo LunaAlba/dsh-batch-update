@@ -333,6 +333,40 @@ view = await renderPage({ t: (key) => key, close: () => {} });
 body = text(view);
 check('stale result does not replace the version arrow', body.includes('0.3.1') && body.includes('→') && !body.includes('已完成'), body.slice(0, 120));
 
+// ── 4c. a finished round: unfinished rows leave the list, keep their reason ──
+// The round re-checks by itself, which empties `results`; the page still has to show
+// what the round did and why the rest is not pickable.
+snapshotBody = {
+  ok: true,
+  data: {
+    ...base,
+    items: [
+      { name: 'dsh-qq-plugin', title: 'dsh-qq-plugin', from: '1.0.2', to: '1.0.5', publishedAt: null },
+      { name: 'dsh-slidestudio', title: { zh: 'DSH SlideStudio', en: 'DSH SlideStudio' }, from: '0.2.8', to: '0.3.5', publishedAt: null },
+    ],
+    update: { status: 'done', done: 3, total: 3, current: null, step: null },
+    results: [],
+    lastRound: {
+      runId: 'run-now',
+      finishedAt: '2026-12-10T13:00:05.000Z',
+      interrupted: null,
+      results: [
+        { name: 'dsh-orb', title: 'dsh-orb', status: 'ok', message: null },
+        { name: 'dsh-slidestudio', title: { zh: 'DSH SlideStudio', en: 'DSH SlideStudio' }, status: 'restart', message: null },
+        { name: 'dsh-ppt', title: 'dsh-ppt', status: 'failed', message: '插件正在被使用，暂时无法替换' },
+      ],
+    },
+  },
+};
+view = await renderPage({ t: (key) => key, close: () => {} });
+body = text(view);
+check('unfinished rows leave the pickable list', collect(view, (node) => node.props?.className === 'uc_row').length === 1, String(collect(view, (node) => node.props?.className === 'uc_row').length));
+check('one checkbox per remaining row plus select-all', collect(view, (node) => node.props?.role === 'checkbox').length === 2, String(collect(view, (node) => node.props?.role === 'checkbox').length));
+check('unfinished group titled with its count', body.includes('本轮未更新（2 个）'), body.slice(0, 80));
+check('unfinished group keeps the failure reason', body.includes('插件正在被使用，暂时无法替换'));
+check('restart row explains what is left', body.includes('需重启') && body.includes('重启 DSH'));
+check('summary counts the round after the re-check', body.includes('成功 1') && body.includes('需重启 1') && body.includes('失败 1'), body.slice(-160));
+
 // ── 5. interrupted queue offers resume ──────────────────────────────────────
 snapshotBody = {
   ok: true,

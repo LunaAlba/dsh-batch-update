@@ -290,6 +290,13 @@ class BatchUpdater {
     /** Finished update rounds, newest first. */
     this.history = [];
     this.lastRestore = null;
+    /**
+     * Outcome of the most recent finished round: {runId, finishedAt, interrupted,
+     * results:[{name,title,status,message}]}. The page lists the plugins a round could
+     * not finish at the bottom, so the outcome has to outlive `results` (which a check
+     * clears). A manual check is what clears it.
+     */
+    this.lastRound = null;
 
     try {
       fs.mkdirSync(this.dir, { recursive: true });
@@ -354,6 +361,14 @@ class BatchUpdater {
     if (Array.isArray(saved.trash)) this.trash = saved.trash.filter((t) => t && typeof t.id === 'string' && t.deletedAt);
     if (Array.isArray(saved.history)) this.history = saved.history.filter((h) => h && Array.isArray(h.items)).slice(0, HISTORY_MAX);
     if (saved.lastRestore && typeof saved.lastRestore === 'object') this.lastRestore = saved.lastRestore;
+    if (saved.lastRound && Array.isArray(saved.lastRound.results)) {
+      this.lastRound = {
+        runId: saved.lastRound.runId ?? null,
+        finishedAt: saved.lastRound.finishedAt ?? null,
+        interrupted: saved.lastRound.interrupted ?? null,
+        results: saved.lastRound.results.filter((r) => r && typeof r.name === 'string' && r.status),
+      };
+    }
   }
 
   persist() {
@@ -377,6 +392,7 @@ class BatchUpdater {
       trash: this.trash,
       history: this.history.slice(0, HISTORY_MAX),
       lastRestore: this.lastRestore,
+      lastRound: this.lastRound,
       recovery: this.recovery,
       recoveredRuns: this.recoveredRuns,
       lastAutoRecover: this.lastAutoRecover,
@@ -406,6 +422,7 @@ class BatchUpdater {
       upToDate: this.upToDate,
       update: this.update,
       results: this.results,
+      lastRound: this.lastRound,
       pending: this.pending,
       lastCheckAt: this.lastCheckAt,
       canResume: !running && this.pending.length > 0,
@@ -742,7 +759,7 @@ class BatchUpdater {
 
   // ── check ──────────────────────────────────────────────────────────────────
 
-  async runCheck() {
+  async runCheck(options = {}) {
     if (this.busyCheck) return false;
     if (this.busyUpdate) return false;
     const manager = this.ctx.pluginManager;
@@ -752,6 +769,12 @@ class BatchUpdater {
       return false;
     }
 
+    const reason = options.reason === 'auto' ? 'auto' : 'manual';
+    // The page shows the previous round's unfinished rows at the bottom. Pressing
+    // 检查 is the user asking for a clean answer, so it drops them; the re-check that
+    // follows a round keeps them, because those rows are still the truth.
+    if (reason === 'manual') this.lastRound = null;
+
     this.busyCheck = true;
     this.check = { status: 'running', startedAt: nowIso(), finishedAt: null, scanned: 0, total: 0, current: null, error: null };
     this.items = [];
@@ -760,7 +783,7 @@ class BatchUpdater {
     // A new check re-answers "what is outdated now", so the previous round's
     // per-plugin outcomes must not decorate the fresh list (they used to linger as
     // a stale 已完成 tag on a plugin that had just shown a new version). The round
-    // itself stays in history, where it belongs.
+    // itself stays in history, and the unfinished half of it stays in lastRound.
     this.results = [];
     this.persist();
 
@@ -1133,6 +1156,21 @@ class BatchUpdater {
       this.update.step = null;
       this.currentRequestId = null;
       this.busyUpdate = false;
+      // Hold on to the outcome: the page lists the plugins this round could not
+      // finish at the bottom, with the reason, and a manual check is what clears them.
+      if (this.results.length > 0) {
+        this.lastRound = {
+          runId: this.update.runId,
+          finishedAt: this.update.finishedAt,
+          interrupted: this.update.interruptReason ?? null,
+          results: this.results.map((result) => ({
+            name: result.name,
+            title: result.title ?? null,
+            status: result.status,
+            message: result.message ?? null,
+          })),
+        };
+      }
       if (!cancelled && this.pending.length > 0) {
         this.update.interruptReason = this.update.interruptReason ?? '还有插件未更新';
       }
@@ -1161,6 +1199,17 @@ class BatchUpdater {
         /* cleanup must never fail the round */
       }
       this.persist();
+      // The list is stale the moment a round ends: the rows that just installed are
+      // no longer candidates, and the user asked not to press 检查 again. A cancelled
+      // round is left alone (it was stopped on purpose), and so is a round that
+      // replaced this very plugin: nothing of the old process can drive a manager it
+      // no longer owns.
+      const selfUpdated = this.results.some((result) => result.name === 'dsh-batch-update');
+      if (!cancelled && !selfUpdated) {
+        void this.runCheck({ reason: 'auto' }).catch(() => {
+          /* the round's own outcome is already on screen */
+        });
+      }
     }
     return true;
   }

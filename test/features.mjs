@@ -7,6 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+// The round re-checks by itself and empties `results`; the outcome lives in lastRound.
+const resultsOf = (state) => (state.lastRound?.results ?? []).concat(state.results);
+
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-features-'));
 process.env.DSH_HOME = home;
 delete process.env.DSH_PROFILE;
@@ -202,7 +205,7 @@ ok('zeta still skipped with prereleases on', Boolean(zetaEnabled) && zetaEnabled
 // 3. update alpha -> backup before, history after
 await call('POST', '/api/batch-update/update', { names: ['alpha'] });
 snap = await waitFor((s) => s.update.status === 'done', 'alpha update done');
-ok('alpha ok', snap.results[0].status === 'ok', snap.results);
+ok('alpha ok', resultsOf(snap)[0].status === 'ok', resultsOf(snap));
 ok('backup created before update', snap.backups.length === 1 && snap.backups[0].reason === 'before-update', snap.backups);
 ok('backup holds profile files', Object.keys(snap.backups[0].files).includes('package.json') && Object.keys(snap.backups[0].files).includes('cordis.patch.yaml') === false, snap.backups[0].files);
 ok('history recorded', snap.history.length === 1 && snap.history[0].items.length === 1 && snap.history[0].items[0].name === 'alpha', snap.history);
@@ -211,7 +214,7 @@ ok('settings survived update', snap.settings.includePrereleases === true);
 // 4. restart-required -> reload applied -> status ok with reload message
 await call('POST', '/api/batch-update/update', { names: ['epsilon'] });
 snap = await waitFor((s) => s.update.status === 'done', 'epsilon update done');
-const epsilon = snap.results.find((r) => r.name === 'epsilon');
+const epsilon = resultsOf(snap).find((r) => r.name === 'epsilon');
 ok('restart-required retried by reload', calls.some((c) => c[0] === 'setBundleEnabled' && c[1] === 'epsilon' && c[2] === true), calls);
 ok('epsilon ended applied', epsilon && epsilon.status === 'ok' && epsilon.message === '已重新加载生效', epsilon);
 ok('same backup reused for identical files', snap.backups.length === 1, snap.backups.length);
@@ -258,8 +261,8 @@ ok('searchContext unused guard: no module-level leaks', typeof registered === 'o
 // 8. fallback chain: no updateBundle on this host -> removeBundle + installBundle, still reported as applied
 delete ctx.pluginManager.updateBundle;
 await call('POST', '/api/batch-update/update', { names: ['eta'] });
-snap = await waitFor((s) => s.update.status === 'done' && s.results.some((r) => r.name === 'eta'), 'eta fallback update done');
-const eta = snap.results.find((r) => r.name === 'eta');
+snap = await waitFor((s) => s.update.status === 'done' && resultsOf(s).some((r) => r.name === 'eta'), 'eta fallback update done');
+const eta = resultsOf(snap).find((r) => r.name === 'eta');
 ok('fallback used removeBundle', calls.some((c) => c[0] === 'removeBundle' && c[1] === 'eta'), calls);
 ok('fallback used installBundle with pinned version', calls.some((c) => c[0] === 'installBundle' && c[1] === 'eta@1.1.0' && c[2] === '1.1.0'), calls);
 ok('fallback ended applied with a note', eta && eta.status === 'ok' && String(eta.message).includes('等效的卸载'), eta);

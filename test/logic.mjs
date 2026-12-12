@@ -163,9 +163,12 @@ if (snap.update.status === 'running') {
   check('total is 2', snap.update.total === 2, String(snap.update.total));
 }
 snap = await waitFor((s) => s.update.status === 'done', 'update done', 8000);
-check('two results recorded', snap.results.length === 2, String(snap.results.length));
-check('alpha applied -> ok', snap.results.find((r) => r.name === 'alpha')?.status === 'ok');
-const betaResult = snap.results.find((r) => r.name === 'beta');
+// The round's outcome survives in lastRound: the auto re-check that follows the round
+// clears `results` almost at once, so anything about "what this round did" reads there.
+const roundResults = snap.lastRound?.results ?? [];
+check('two results recorded', roundResults.length === 2, String(roundResults.length));
+check('alpha applied -> ok', roundResults.find((r) => r.name === 'alpha')?.status === 'ok');
+const betaResult = roundResults.find((r) => r.name === 'beta');
 check('beta failure -> failed', betaResult?.status === 'failed', betaResult?.status);
 check('beta reason is human', typeof betaResult?.message === 'string' && betaResult.message.length > 6 && !betaResult.message.includes(' at '), betaResult?.message);
 check('pending cleared after success', Array.isArray(snap.pending) && snap.pending.length === 0);
@@ -175,10 +178,20 @@ const ids = new Set(calls.filter((c) => c[0] === 'updateBundle').map((c) => c[3]
 check('a fresh requestId per plugin', ids.size === 2, String(ids.size));
 check('update order preserved', calls.filter((c) => c[0] === 'updateBundle').map((c) => c[1]).join(',') === 'alpha,beta');
 
+// 3b. the round re-checks by itself, so the list is current without pressing 检查
+snap = await waitFor((s) => s.check.status === 'done' && !!s.lastRound && s.check.startedAt >= s.update.finishedAt, 'auto re-check', 8000);
+check('auto re-check ran after the round', snap.check.startedAt >= snap.update.finishedAt, `${snap.check.startedAt} >= ${snap.update.finishedAt}`);
+check('lastRound survives the auto re-check', (snap.lastRound?.results ?? []).length === 2, String((snap.lastRound?.results ?? []).length));
+
 // 4. state file persisted
 const stateFile = path.join(home, 'plugin-batch-update', 'state.json');
 const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-check('state.json persisted', saved.version === 1 && saved.items.length === 2 && saved.results.length === 2);
+check('state.json persisted', saved.version === 1 && saved.items.length === 2 && (saved.lastRound?.results ?? []).length === 2);
+
+// 4b. pressing 检查 is what clears the previous round's rows
+await call('POST', '/api/batch-update/check', {});
+snap = await waitFor((s) => s.check.status === 'done', 'manual check after round', 8000);
+check('manual check clears lastRound', snap.lastRound === null);
 
 // 5. busy guard
 const busyAnswer = await call('POST', '/api/batch-update/update', { names: ['alpha'] });
@@ -236,8 +249,8 @@ check('pending kept for resume', reloaded.pending.join(',') === 'alpha', JSON.st
 check('canResume true', reloaded.canResume === true);
 const resumeAnswer = await call('POST', '/api/batch-update/update', { resume: true });
 check('resume accepted', resumeAnswer.status === 200, String(resumeAnswer.status));
-snap = await waitFor((s) => s.update.status === 'done' && s.results.length === 1, 'resume done', 8000);
-check('resume updated the pending plugin', snap.results[0]?.name === 'alpha' && snap.pending.length === 0);
+snap = await waitFor((s) => s.update.status === 'done' && s.check.status === 'done', 'resume done', 8000);
+check('resume updated the pending plugin', (snap.lastRound?.results ?? [])[0]?.name === 'alpha' && snap.pending.length === 0);
 
 const failed = results.filter((r) => !r.ok);
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' checks passed');
