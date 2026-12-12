@@ -24,7 +24,7 @@ const bundles = [
     version: '1.0.0',
     enabled: true,
     meta: { title: '阿尔法' },
-    rows: [{ rowId: 'alpha#0', moduleName: 'alpha', entryId: 'entry-alpha' }],
+    rows: [{ rowId: 'alpha#0', moduleName: 'alpha', entryId: 'include:alpha#0' }],
   },
   {
     name: 'beta',
@@ -33,7 +33,7 @@ const bundles = [
     version: '1.0.0',
     enabled: true,
     meta: { title: '贝塔' },
-    rows: [{ rowId: 'beta#0', moduleName: 'beta', entryId: 'entry-beta' }],
+    rows: [{ rowId: 'beta#0', moduleName: 'beta', entryId: 'include:beta#0' }],
   },
   {
     name: 'delta',
@@ -57,8 +57,8 @@ const calls = [];
 let progressListener = null;
 /** Which loader entries exist; `beta`'s entry exists but has no mounted fiber. */
 let loaderEntries = [
-  { options: { id: 'entry-alpha', name: 'alpha' }, fiber: { uid: 1 } },
-  { options: { id: 'entry-beta', name: 'beta' }, fiber: null },
+  { options: { id: 'include:alpha#0', name: 'alpha' }, fiber: { uid: 1 } },
+  { options: { id: 'include:beta#0', name: 'beta' }, fiber: null },
 ];
 
 const pluginManager = {
@@ -223,7 +223,7 @@ check('idle bundle updated without switching', calls.filter((c) => c[0] === 'set
 check('idle bundle result ok', snap.results.find((r) => r.name === 'delta')?.status === 'ok');
 
 // 6. if the update itself fails, the plugin still comes back on
-loaderEntries = [{ options: { id: 'entry-beta', name: 'beta' }, fiber: { uid: 2 } }];
+loaderEntries = [{ options: { id: 'include:beta#0', name: 'beta' }, fiber: { uid: 2 } }];
 const failing = pluginManager.updateBundle;
 pluginManager.updateBundle = async (name, version, options) => {
   calls.push(['updateBundle', name, version]);
@@ -241,8 +241,8 @@ check('failed round cleared the disabled list', snap.update.disabledNames.length
 // 7. the remembered answer is a persisted setting
 answer = await call('POST', '/api/batch-update/settings', { autoDisableInUse: true });
 // 8. the id alone is enough: a mounted entry whose name differs still blocks
-loaderEntries = [{ options: { id: 'entry-delta', name: 'delta-alias' }, fiber: { uid: 7 } }];
-bundles[2].rows = [{ rowId: 'delta#0', moduleName: 'delta', entryId: 'entry-delta' }];
+loaderEntries = [{ options: { id: 'include:delta#0', name: 'delta-alias' }, fiber: { uid: 7 } }];
+bundles[2].rows = [{ rowId: 'delta#0', moduleName: 'delta', entryId: 'include:delta#0' }];
 answer = await call('POST', '/api/batch-update/preflight', { names: ['delta'] });
 check('entry id alone marks a row live', answer.body.data.inUse.map((e) => e.name).join(',') === 'delta', JSON.stringify(answer.body.data));
 
@@ -254,7 +254,7 @@ check('string rows are harmless', answer.status === 200 && answer.body.data.inUs
 // 10. the read-only diag route explains what the host sees
 const diag = await call('GET', '/api/batch-update/diag');
 check('diag reports loader readability', diag.body.data.loaderReadable === true);
-check('diag lists rows with entry ids', JSON.stringify(diag.body.data.bundles.find((b) => b.name === 'alpha')?.rows ?? []).includes('entry-alpha'));
+check('diag lists rows with entry ids', JSON.stringify(diag.body.data.bundles.find((b) => b.name === 'alpha')?.rows ?? []).includes('include:alpha#0'));
 
 const saved = await call('POST', '/api/batch-update/settings', { autoDisableInUse: true });
 check('remember answer persists', saved.body.data.settings.autoDisableInUse === true);

@@ -1191,15 +1191,19 @@ function normaliseRow(row) {
 }
 
 /**
- * Is one row currently mounted? The loader entry id is the strong signal; the
- * module name only stands in when the manager gave us no entry id at all.
- * When the loader cannot be read, a row that owns an entry id is assumed live.
+ * Is one row currently mounted?
+ *
+ * The engine fills `entryId` only when exactly one live entry carries the row,
+ * and it writes the loader entry id itself (`include:<rowId>`). So the id is
+ * the whole answer: a module name is shared by every bundle that mounts the
+ * same package (agent presets, for one), and a row with no entry id is not
+ * mounted at all. When the loader cannot be read, a row that owns an entry id
+ * is assumed live — the conservative way round.
  */
 function rowIsLive(row, live) {
-  if (!live) return Boolean(row.entryId);
-  if (row.entryId && live.ids.has(row.entryId)) return true;
-  if (!row.entryId && row.moduleName && live.names.has(row.moduleName)) return true;
-  return false;
+  if (!row.entryId) return false;
+  if (!live) return true;
+  return live.ids.has(row.entryId);
 }
 
 /** Thrown when a running bundle needs to be unplugged and the caller did not agree to it. */
