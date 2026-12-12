@@ -86,8 +86,23 @@ const pluginManager = {
   },
   async setBundleEnabled(name, enabled) {
     calls.push(['setBundleEnabled', name, enabled]);
+    // The real call rewrites the profile manifest first, so the bundle's own
+    // `enabled` flag changes even on the paths that do not apply live.
+    const bundle = bundles.find((item) => item.name === name);
+    if (bundle) bundle.enabled = enabled;
     const entry = loaderEntries.find((item) => item.options.name === name);
     if (entry) entry.fiber = enabled ? { uid: 1 } : null;
+    return { application: 'applied', changed: true };
+  },
+  /** Entry-level switch: what the Plugins page's own toggle calls. */
+  async setPluginEnabled(entryId, enabled) {
+    calls.push(['setPluginEnabled', ...(Array.isArray(entryId) ? entryId : [entryId]), enabled]);
+    const ids = Array.isArray(entryId) ? entryId : [entryId];
+    for (const id of ids) {
+      const entry = loaderEntries.find((item) => item.id === id);
+      if (!entry) continue;
+      entry.fiber = enabled ? { uid: 1 } : null;
+    }
     return { application: 'applied', changed: true };
   },
 };
@@ -200,28 +215,31 @@ snap = await waitIdle('skip round');
 const skip = resultsOf(snap).find((result) => result.name === 'alpha');
 check('running bundle skipped', skip?.status === 'failed', JSON.stringify(skip));
 check('skip explains itself', /正在运行/.test(skip?.message ?? ''), skip?.message);
-check('skip touches no switch', calls.filter((c) => c[0] === 'setBundleEnabled').length === 0, JSON.stringify(calls));
+const switchCalls = (list) => list.filter((c) => c[0] === 'setPluginEnabled' || c[0] === 'setBundleEnabled');
+check('skip touches no switch', switchCalls(calls).length === 0, JSON.stringify(calls));
 
-// 4. with allowDisable: off → update → on, in that order
+// 4. with allowDisable: off → update → on, in that order, through the entry
 calls.length = 0;
 await call('POST', '/api/batch-update/update', { names: ['alpha'], allowDisable: true });
 snap = await waitIdle('allowed round');
 const done = resultsOf(snap).find((result) => result.name === 'alpha');
-const order = calls.filter((c) => c[0] === 'setBundleEnabled' || c[0] === 'updateBundle');
+const order = calls.filter((c) => c[0] === 'setPluginEnabled' || c[0] === 'updateBundle');
 check('allowed update succeeded', done?.status === 'ok', JSON.stringify(done));
 check(
-  'disabled, updated, re-enabled in order',
-  order.map((c) => (c[0] === 'setBundleEnabled' ? String(c[2]) : 'update')).join('>') === 'false>update>true',
+  'entry switched off, updated, switched back on in order',
+  order.map((c) => (c[0] === 'updateBundle' ? 'update' : String(c[2]))).join('>') === 'false>update>true',
   JSON.stringify(order),
 );
-check('nothing left disabled', snap.update.disabledNames.length === 0);
-check('all bundles enabled afterwards', bundles.every((bundle) => bundle.enabled !== false));
+check('the unplug went through the entry, not the bundle', switchCalls(calls).every((c) => c[0] === 'setPluginEnabled'), JSON.stringify(calls));
+check('nothing left disabled', snap.update.disabledNames.length === 0 && snap.update.disabledEntries.length === 0);
+check('all bundles enabled afterwards', bundles.every((bundle) => bundle.enabled !== false), JSON.stringify(bundles.map((b) => [b.name, b.enabled])));
+check('the row that was switched off is mounted again', (loaderEntries.find((entry) => entry.id === 'include:alpha#0')?.fiber ?? null) !== null);
 
 // 5. an idle bundle never triggers the off/on dance
 calls.length = 0;
 await call('POST', '/api/batch-update/update', { names: ['delta'], allowDisable: true });
 snap = await waitIdle('idle round');
-check('idle bundle updated without switching', calls.filter((c) => c[0] === 'setBundleEnabled').length === 0, JSON.stringify(calls));
+check('idle bundle updated without switching', switchCalls(calls).length === 0, JSON.stringify(calls));
 check('idle bundle result ok', resultsOf(snap).find((r) => r.name === 'delta')?.status === 'ok');
 
 // 6. if the update itself fails, the plugin still comes back on
@@ -235,10 +253,50 @@ calls.length = 0;
 await call('POST', '/api/batch-update/update', { names: ['beta'], allowDisable: true });
 snap = await waitIdle('failing round');
 pluginManager.updateBundle = failing;
-const failedOrder = calls.filter((c) => c[0] === 'setBundleEnabled' || c[0] === 'updateBundle');
-check('failed update re-enabled the plugin', failedOrder.map((c) => (c[0] === 'setBundleEnabled' ? String(c[2]) : 'update')).join('>') === 'false>update>true', JSON.stringify(failedOrder));
+const failedOrder = calls.filter((c) => c[0] === 'setPluginEnabled' || c[0] === 'updateBundle');
+check('failed update re-enabled the plugin', failedOrder.map((c) => (c[0] === 'updateBundle' ? 'update' : String(c[2]))).join('>') === 'false>update>true', JSON.stringify(failedOrder));
 check('failed round reports failure', resultsOf(snap).find((r) => r.name === 'beta')?.status === 'failed');
-check('failed round cleared the disabled list', snap.update.disabledNames.length === 0);
+check('failed round cleared the disabled list', snap.update.disabledNames.length === 0 && snap.update.disabledEntries.length === 0);
+
+// 6b. a host without the entry switch falls back to the bundle switch, and still
+// switches it back on — even though that path only rewrites the manifest.
+const entrySwitch = pluginManager.setPluginEnabled;
+delete pluginManager.setPluginEnabled;
+loaderEntries = [{ id: 'include:alpha#0', options: { name: 'alpha' }, fiber: { uid: 3 } }];
+bundles[0].enabled = true;
+calls.length = 0;
+await call('POST', '/api/batch-update/update', { names: ['alpha'], allowDisable: true });
+snap = await waitIdle('fallback round');
+pluginManager.setPluginEnabled = entrySwitch;
+const fallbackOrder = calls.filter((c) => c[0] === 'setBundleEnabled' || c[0] === 'updateBundle');
+check(
+  'no entry switch: bundle off, update, bundle on',
+  fallbackOrder.map((c) => (c[0] === 'updateBundle' ? 'update' : String(c[2]))).join('>') === 'false>update>true',
+  JSON.stringify(fallbackOrder),
+);
+check('fallback round left the bundle enabled', bundles[0].enabled === true);
+check('fallback round cleared the disabled list', snap.update.disabledNames.length === 0);
+
+// 6c. a fallback switch that refuses to apply still gets written back: the manifest
+// was already rewritten, so leaving it off would hide the plugin on the next start.
+delete pluginManager.setPluginEnabled;
+const bundleSwitch = pluginManager.setBundleEnabled;
+pluginManager.setBundleEnabled = async (name, enabled) => {
+  calls.push(['setBundleEnabled', name, enabled]);
+  if (!enabled) return { application: 'restart-required', changed: true, restartReason: 'package-moved' };
+  bundles[0].enabled = true;
+  return { application: 'applied', changed: true };
+};
+calls.length = 0;
+await call('POST', '/api/batch-update/update', { names: ['alpha'], allowDisable: true });
+snap = await waitIdle('restart-required round');
+pluginManager.setBundleEnabled = bundleSwitch;
+pluginManager.setPluginEnabled = entrySwitch;
+const stuck = resultsOf(snap).find((r) => r.name === 'alpha');
+check('restart-required fallback skips instead of crashing', stuck?.status === 'failed', JSON.stringify(stuck));
+check('restart-required fallback says a restart is needed', /重启/.test(stuck?.message ?? ''), stuck?.message);
+check('restart-required fallback switched the bundle back on', bundles[0].enabled === true);
+check('restart-required fallback cleared the disabled list', snap.update.disabledNames.length === 0, JSON.stringify(snap.update.disabledNames));
 
 // 7. the remembered answer is a persisted setting
 answer = await call('POST', '/api/batch-update/settings', { autoDisableInUse: true });

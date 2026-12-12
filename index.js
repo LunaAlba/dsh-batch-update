@@ -984,11 +984,13 @@ class BatchUpdater {
    * generation, so every row keeps running and `updateBundle` then refuses with
    * `bundle-in-use`. Switching the rows off through the plugin entries is what the
    * Plugins page's own switch does, and that one applies live.
-   * @returns the entries switched off, the bundles still running, and why.
+   * @returns the entries switched off, the bundles switched off, the ones still
+   * running, and why.
    */
   async unplugForUpdate(name) {
     const manager = this.ctx.pluginManager;
     const entries = [];
+    const bundles = [];
     const errors = [];
     let restartReason = null;
     if (manager && typeof manager.setPluginEnabled === 'function') {
@@ -1010,16 +1012,24 @@ class BatchUpdater {
       // Last resort, and only when it is honest about it: this path cannot apply live.
       try {
         const outcome = await manager.setBundleEnabled(name, false);
-        if (outcome?.application === 'failed' || outcome?.application === 'restart-required') {
-          restartReason = outcome?.restartReason ?? restartReason;
-          errors.push(`bundle 停用没有即时生效（${outcome?.restartReason ?? outcome?.application}）`);
+        if (outcome?.application === 'failed') {
+          errors.push(`bundle 停用失败（${outcome?.restartReason ?? outcome?.application}）`);
+        } else {
+          // `restart-required` still rewrites the profile manifest, so the bundle has
+          // to be switched back on even when the rows kept running — otherwise the
+          // round would leave a plugin that disappears on the next start.
+          bundles.push(name);
+          if (outcome?.application === 'restart-required' || outcome?.restartReason) {
+            restartReason = outcome?.restartReason ?? outcome?.application;
+            errors.push(`bundle 停用没有即时生效（${restartReason}）`);
+          }
         }
       } catch (error) {
         errors.push(messageOf(error));
       }
       left = await this.runningPlugins([name]);
     }
-    return { entries, left, errors, restartReason };
+    return { entries, bundles, left, errors, restartReason };
   }
 
   /**
@@ -1175,6 +1185,9 @@ class BatchUpdater {
               this.update.disabledEntries = (this.update.disabledEntries ?? []).concat(
                 unplugged.entries.map((entryId) => ({ name: item.name, entryId })),
               );
+            }
+            if (unplugged.bundles?.length > 0) {
+              this.update.disabledNames = (this.update.disabledNames ?? []).concat(unplugged.bundles);
             }
             if (unplugged.left.length > 0) {
               const hint = unplugged.restartReason ? '（需要重启 DSH 才能生效）' : '';
