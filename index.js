@@ -1,0 +1,1121 @@
+/**
+ * dsh-batch-update — Host half.
+ *
+ * Owns the check and update loop so it survives closing the Settings page:
+ * the Client half only reads a persisted snapshot through HTTP routes.
+ * All real work goes through the native Host `pluginManager` service
+ * (`listBundles` / `listVersions` / `updateBundle`), which is exactly what
+ * Plugins > versions uses.
+ *
+ * Optional integrations are all degradation-tolerant: nothing here depends on
+ * another plugin being installed.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+
+export const inject = ['pluginManager', 'webServer', 'profileContext'];
+
+const ROUTE = '/api/batch-update';
+const STATE_VERSION = 1;
+const MAX_RESULTS = 100;
+const HISTORY_MAX = 200;
+/** Profile files worth keeping before an update: enough to put the profile back. */
+const BACKUP_FILES = ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml', 'pnpm-workspace.yaml'];
+
+const DEFAULT_SETTINGS = {
+  // Off by default: a fresh install should never touch the network until the
+  // user asks for it (matches how careful DSH plugins behave on open).
+  checkOnStart: false,
+  startupDelaySeconds: 30,
+  intervalHours: 0,
+  includePrereleases: false,
+  backupKeep: 10,
+  backupTrashDays: 7,
+};
+
+/** Human, one line, no stack traces. */
+const CODE_REASON = {
+  'management-required': '这个插件由 DSH 自身安装管理，不能在这里更新',
+  unaddressable: '这个插件的安装来源无法定位，需要手动更新',
+  'unknown-plugin': '找不到这个插件',
+  'invalid-spec': '安装信息不完整，无法更新',
+  'not-bundle': '这个包不是插件包',
+  'incompatible-version': '新版本要求的 DSH 版本和当前不符',
+  'unsupported-platform': '新版本不支持当前系统',
+  'unexpected-package': '装回来的是别的包，已自动回滚',
+  'stop-profile': '更新前需要先停止当前 profile',
+  'bundle-in-use': '插件正在被使用，暂时无法替换',
+  'operation-error': '安装过程出错，已自动回滚',
+  network: '连不上插件源（网络或代理问题）',
+  'not-found': '插件源里找不到这个版本',
+  'not-updatable': '插件源没有提供可更新版本',
+};
+const KIND_REASON = {
+  'pnpm-missing': '找不到 pnpm',
+  timeout: '安装超时',
+  'not-found': '插件源里找不到这个版本',
+  'no-matching-version': '没有匹配的版本',
+  network: '连不上插件源',
+  'disk-full': '磁盘空间不足',
+  permission: '没有写入权限',
+  'build-blocked': '构建脚本被拦截，需要手动批准',
+  integrity: '包完整性校验失败',
+  unknown: '安装失败',
+};
+/** Why a restart is still needed after the native enable/reload step. */
+const RESTART_REASON = {
+  'no-hmr': '当前 profile 没有启用 HMR',
+  'module-comparison': '新代码没能换进运行中的进程',
+  'package-moved': '插件包的位置变了',
+  'host-module': '涉及 DSH 宿主模块',
+  'unmanaged-plugin': '有未纳入管理的插件行',
+};
+
+function dshHome() {
+  const fromEnv = process.env.DSH_HOME;
+  if (fromEnv) return fromEnv;
+  return path.join(os.homedir(), '.dsh');
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function messageOf(error) {
+  if (!error) return '未知错误';
+  if (typeof error === 'string') return error;
+  return String(error.message ?? error);
+}
+
+const NETWORK_HINT = /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network|socket hang up|getaddrinfo|timeout/i;
+
+/** Turns a raw fetch/registry failure into one sentence a person can act on. */
+function friendlyError(error) {
+  const text = messageOf(error);
+  if (NETWORK_HINT.test(text)) return '连不上插件源（网络不通或 npm 拒绝连接），稍后重试即可';
+  return text;
+}
+
+function requirementsText(incompatible) {  const req = incompatible?.requirements;
+  if (!req || typeof req !== 'object') return '';
+  return Object.entries(req)
+    .map(([name, range]) => `${name} ${range}`)
+    .join(', ');
+}
+
+function restartText(result) {
+  const reason = result?.restartReason;
+  const why = reason ? RESTART_REASON[reason] : '';
+  return why ? `新版本已安装，需要重启 DSH 才能生效（${why}）` : '新版本已安装，需要重启 DSH 才能生效';
+}
+
+/** One concise line describing a failed update result. */
+function describeFailure(payload) {
+  const result = payload?.result ?? {};
+  const error = result.error ?? {};
+  let text = CODE_REASON[error.code] ?? (error.code ? `更新失败（${error.code}）` : '更新失败');
+  const kind = result.packageResult?.kind;
+  if (kind && KIND_REASON[kind] && !text.includes(KIND_REASON[kind])) text += `：${KIND_REASON[kind]}`;
+  const req = requirementsText(error.incompatible);
+  if (req) text += `（需要 ${req}）`;
+  if (payload?.restore) text += '，已自动回滚到原版本';
+  return text;
+}
+
+function describeRefused(listed) {
+  const problem = listed?.problem;
+  let text = CODE_REASON[problem] ?? '暂时读不到可更新版本';
+  if (problem === 'network') text += '，稍后重试即可';
+  return text;
+}
+
+function titleOf(bundle) {
+  const meta = bundle?.meta;
+  const title = meta?.title;
+  if (title && typeof title === 'object') return title;
+  if (typeof title === 'string' && title) return title;
+  return bundle?.name ?? '';
+}
+
+/**
+ * Pick the version this page would install: newest usable, newest first.
+ * @param versions Version list straight from `listVersions`.
+ * @param allowPrerelease Honour prerelease tags when the setting is on.
+ */
+function pickCandidate(versions, { allowPrerelease = false } = {}) {
+  const list = (Array.isArray(versions) ? versions : []).filter(Boolean);
+  const usable = list.filter(
+    (v) => v.bundle === true && !v.incompatible && !v.deprecated && (allowPrerelease || !v.prerelease),
+  );
+  if (usable.length > 0) return { version: usable[0] };
+  if (list.length === 0) return { none: true };
+
+  // A newer version exists but cannot run here: say which one and what it needs.
+  // This comes first on purpose — turning the prerelease switch on changes
+  // nothing when the prerelease itself is incompatible with this DSH build.
+  const blocked = list.find((v) => v.bundle === true && !v.deprecated && v.incompatible);
+  if (blocked) {
+    const tag = blocked.prerelease ? '（预发布版）' : '';
+    return {
+      reason: `新版本 ${blocked.version}${tag} 需要 ${requirementsText(blocked.incompatible) || '更高的 DSH 版本'}，当前版本不满足，已跳过`,
+      code: 'incompatible-version',
+    };
+  }
+
+  const prereleases = list.filter((v) => v.prerelease && v.bundle === true && !v.deprecated);
+  if (!allowPrerelease && prereleases.length > 0) {
+    return {
+      reason: `只有预发布版本（最新 ${prereleases[0].version}），已跳过；可在下方开启“允许预发布版本”`,
+      code: 'prerelease',
+    };
+  }
+
+  if (list.every((v) => v.deprecated)) return { reason: '新版本已被标记为废弃，已跳过', code: 'deprecated' };
+  if (list.every((v) => v.bundle !== true)) return { reason: '插件源里的新版本不再是插件包', code: 'not-bundle' };
+  return { reason: '没有可安装的新版本', code: 'no-candidate' };
+}
+
+/**
+ * The profile directory that owns this installation.
+ * `profileContext.dir` is the authoritative answer at runtime; the fallbacks
+ * only exist so a stripped-down host (or a test stub) still resolves something
+ * instead of throwing.
+ */
+function resolveProfileDir(ctx) {
+  try {
+    const dir = ctx?.profileContext?.dir;
+    if (typeof dir === 'string' && dir) return dir;
+  } catch {
+    /* fall through */
+  }
+  const home = dshHome();
+  const root = path.join(home, 'profiles');
+  const named = process.env.DSH_PROFILE;
+  if (named) return path.join(root, named);
+  try {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (fs.existsSync(path.join(root, entry.name, 'node_modules', 'dsh-batch-update'))) {
+        return path.join(root, entry.name);
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return path.join(root, 'desktop');
+}
+
+function backupStamp() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
+function sameFileSet(a, b) {
+  const keys = Object.keys(a ?? {});
+  if (keys.length === 0) return false;
+  const other = b ?? {};
+  if (keys.length !== Object.keys(other).length) return false;
+  return keys.every((name) => a[name] && other[name] && a[name].sha256 === other[name].sha256);
+}
+
+class BatchUpdater {
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.dir = path.join(dshHome(), 'plugin-batch-update');
+    this.file = path.join(this.dir, 'state.json');
+    this.profileDir = resolveProfileDir(ctx);
+    this.busyCheck = false;
+    this.busyUpdate = false;
+    this.currentRequestId = null;
+    /** Set by the plugin to re-arm the background schedule after settings change. */
+    this.onSettings = null;
+
+    this.settings = { ...DEFAULT_SETTINGS };
+    this.check = { status: 'idle', startedAt: null, finishedAt: null, scanned: 0, total: 0, current: null, error: null };
+    /** Updatable bundles: name, title (localized raw), from, to, publishedAt, description. */
+    this.items = [];
+    /** Bundles that have versions but cannot be updated here. */
+    this.skipped = [];
+    /** Bundles checked and already newest (count only). */
+    this.upToDate = 0;
+    this.update = {
+      status: 'idle',
+      startedAt: null,
+      finishedAt: null,
+      current: null,
+      step: null,
+      done: 0,
+      total: 0,
+      cancel: false,
+      interruptReason: null,
+      runId: null,
+      backupId: null,
+    };
+    this.results = [];
+    this.pending = [];
+    this.lastCheckAt = null;
+    /** Profile backups: id, at, reason, runId, files, bytes, pinned, failed. */
+    this.backups = [];
+    /** Moved-out backups waiting for their grace period. */
+    this.trash = [];
+    /** Finished update rounds, newest first. */
+    this.history = [];
+    this.lastRestore = null;
+
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+    } catch {
+      /* the routes still work in memory only */
+    }
+    this.load();
+    try {
+      this.purgeTrash();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // ── persistence ────────────────────────────────────────────────────────────
+
+  load() {
+    let saved = null;
+    try {
+      saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+    } catch {
+      saved = null;
+    }
+    if (!saved || saved.version !== STATE_VERSION) return;
+    if (saved.settings && typeof saved.settings === 'object') {
+      this.settings = { ...DEFAULT_SETTINGS, ...saved.settings };
+    }
+    if (saved.check && typeof saved.check === 'object') {
+      this.check = { ...this.check, ...saved.check, status: saved.check.status === 'running' ? 'idle' : saved.check.status };
+    }
+    if (Array.isArray(saved.items)) this.items = saved.items.filter((i) => i && typeof i.name === 'string' && i.to);
+    if (Array.isArray(saved.skipped)) this.skipped = saved.skipped;
+    if (typeof saved.upToDate === 'number') this.upToDate = saved.upToDate;
+    if (Array.isArray(saved.results)) this.results = saved.results.slice(-MAX_RESULTS);
+    if (saved.update && typeof saved.update === 'object') {
+      const running = saved.update.status === 'running';
+      this.update = {
+        ...this.update,
+        ...saved.update,
+        status: running ? 'interrupted' : saved.update.status,
+        current: null,
+        step: null,
+        cancel: false,
+        interruptReason: running ? '上次更新在结束前被中断' : saved.update.interruptReason ?? null,
+      };
+    }
+    if (Array.isArray(saved.pending) && saved.pending.length > 0) this.pending = saved.pending.filter((n) => typeof n === 'string');
+    if (saved.lastCheckAt) this.lastCheckAt = saved.lastCheckAt;
+    if (Array.isArray(saved.backups)) this.backups = saved.backups.filter((b) => b && typeof b.id === 'string' && b.files);
+    if (Array.isArray(saved.trash)) this.trash = saved.trash.filter((t) => t && typeof t.id === 'string' && t.deletedAt);
+    if (Array.isArray(saved.history)) this.history = saved.history.filter((h) => h && Array.isArray(h.items)).slice(0, HISTORY_MAX);
+    if (saved.lastRestore && typeof saved.lastRestore === 'object') this.lastRestore = saved.lastRestore;
+  }
+
+  persist() {
+    const payload = {
+      version: STATE_VERSION,
+      savedAt: nowIso(),
+      settings: this.settings,
+      check: { ...this.check, current: null },
+      items: this.items,
+      skipped: this.skipped,
+      upToDate: this.upToDate,
+      update: {
+        ...this.update,
+        current: this.update.status === 'running' ? this.update.current : null,
+        step: this.update.status === 'running' ? this.update.step : null,
+      },
+      results: this.results.slice(-MAX_RESULTS),
+      pending: this.pending,
+      lastCheckAt: this.lastCheckAt,
+      backups: this.backups,
+      trash: this.trash,
+      history: this.history.slice(0, HISTORY_MAX),
+      lastRestore: this.lastRestore,
+    };
+    const tmp = `${this.file}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+      fs.renameSync(tmp, this.file);
+    } catch {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  snapshot() {
+    const running = this.update.status === 'running';
+    return {
+      version: STATE_VERSION,
+      profile: path.basename(this.profileDir),
+      settings: this.settings,
+      check: this.check,
+      items: this.items,
+      skipped: this.skipped,
+      upToDate: this.upToDate,
+      update: this.update,
+      results: this.results,
+      pending: this.pending,
+      lastCheckAt: this.lastCheckAt,
+      canResume: !running && this.pending.length > 0,
+      backups: this.backups.slice(0, 30),
+      history: this.history.slice(0, 20),
+      trashCount: this.trash.length,
+      lastRestore: this.lastRestore,
+      serverNow: nowIso(),
+    };
+  }
+
+  // ── settings ───────────────────────────────────────────────────────────────
+
+  patchSettings(patch) {
+    const clampInt = (value, min, max, fallback) => {
+      const number = Math.round(Number(value));
+      if (!Number.isFinite(number)) return fallback;
+      return Math.min(max, Math.max(min, number));
+    };
+    const current = this.settings;
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.checkOnStart === 'boolean') current.checkOnStart = patch.checkOnStart;
+      if (patch.startupDelaySeconds !== undefined) {
+        current.startupDelaySeconds = clampInt(patch.startupDelaySeconds, 0, 600, current.startupDelaySeconds);
+      }
+      if (patch.intervalHours !== undefined) {
+        current.intervalHours = clampInt(patch.intervalHours, 0, 168, current.intervalHours);
+      }
+      if (typeof patch.includePrereleases === 'boolean') current.includePrereleases = patch.includePrereleases;
+      if (patch.backupKeep !== undefined) {
+        current.backupKeep = clampInt(patch.backupKeep, 0, 200, current.backupKeep);
+      }
+      if (patch.backupTrashDays !== undefined) {
+        current.backupTrashDays = clampInt(patch.backupTrashDays, 1, 365, current.backupTrashDays);
+      }
+    }
+    this.persist();
+    if (typeof this.onSettings === 'function') {
+      try {
+        this.onSettings();
+      } catch {
+        /* the timer is best effort */
+      }
+    }
+    return this.settings;
+  }
+
+  // ── backups ────────────────────────────────────────────────────────────────
+
+  backupRoot() {
+    return path.join(this.dir, 'backups');
+  }
+
+  trashRoot() {
+    return path.join(this.dir, 'backups', '.trash');
+  }
+
+  backupDir(id) {
+    return path.join(this.backupRoot(), id);
+  }
+
+  /** Hash the profile files an update could disturb; absent files are simply not recorded. */
+  digestProfileFiles() {
+    const files = {};
+    for (const name of BACKUP_FILES) {
+      const from = path.join(this.profileDir, name);
+      try {
+        const buffer = fs.readFileSync(from);
+        files[name] = {
+          sha256: createHash('sha256').update(buffer).digest('hex'),
+          bytes: buffer.length,
+        };
+      } catch {
+        /* this profile does not have that file */
+      }
+    }
+    return files;
+  }
+
+  /**
+   * Keep the current profile files before the first update of a round.
+   * Identical files reuse the newest backup instead of piling up copies.
+   */
+  ensureBackup(reason, runId) {
+    const files = this.digestProfileFiles();
+    if (Object.keys(files).length === 0) return null;
+    const latest = this.backups[0];
+    if (latest && !latest.failed && sameFileSet(latest.files, files)) {
+      latest.lastUsedAt = nowIso();
+      latest.lastRunId = runId ?? null;
+      this.persist();
+      return latest;
+    }
+    const id = `${backupStamp()}-${Math.random().toString(36).slice(2, 6)}`;
+    const dir = this.backupDir(id);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      for (const name of Object.keys(files)) {
+        fs.copyFileSync(path.join(this.profileDir, name), path.join(dir, name));
+      }
+    } catch (error) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+      throw error;
+    }
+    const totalBytes = Object.values(files).reduce((sum, entry) => sum + (Number(entry.bytes) || 0), 0);
+    const entry = { id, at: nowIso(), reason, runId: runId ?? null, files, bytes: totalBytes, pinned: false, failed: false };
+    this.backups.unshift(entry);
+    this.persist();
+    this.pruneBackups();
+    return entry;
+  }
+
+  /** Move one backup out of the list: kept in the trash for a grace period. */
+  dropBackup(id) {
+    const index = this.backups.findIndex((backup) => backup.id === id);
+    if (index < 0) return false;
+    const entry = this.backups[index];
+    this.backups.splice(index, 1);
+    const from = this.backupDir(id);
+    const to = path.join(this.trashRoot(), `${id}-${Date.now()}`);
+    let dir = null;
+    try {
+      fs.mkdirSync(this.trashRoot(), { recursive: true });
+      fs.renameSync(from, to);
+      dir = to;
+    } catch {
+      try {
+        fs.rmSync(from, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    this.trash.unshift({ id, deletedAt: nowIso(), dir, backup: entry });
+    this.persist();
+    return true;
+  }
+
+  /** Keep the newest N removable backups; pinned and failed-round backups stay. */
+  pruneBackups() {
+    const keep = Number(this.settings.backupKeep) || 0;
+    if (keep <= 0) return 0;
+    const removable = this.backups.filter((backup) => !backup.pinned && !backup.failed);
+    const excess = removable.slice(keep);
+    for (const entry of excess) this.dropBackup(entry.id);
+    return excess.length;
+  }
+
+  /** Physically delete trash older than the grace period. */
+  purgeTrash() {
+    const days = Math.max(1, Number(this.settings.backupTrashDays) || 7);
+    const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+    const kept = [];
+    let removed = 0;
+    for (const item of this.trash) {
+      const stamp = Date.parse(item.deletedAt);
+      if (Number.isFinite(stamp) && stamp >= cutoff) {
+        kept.push(item);
+        continue;
+      }
+      removed += 1;
+      const dir = item.dir || path.join(this.trashRoot(), item.id);
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* a locked directory is retried on the next sweep */
+      }
+    }
+    if (kept.length !== this.trash.length) {
+      this.trash = kept;
+      this.persist();
+    }
+    return removed;
+  }
+
+  setPinned(id, pinned) {
+    const entry = this.backups.find((backup) => backup.id === id);
+    if (!entry) return null;
+    entry.pinned = pinned === true;
+    this.persist();
+    return entry;
+  }
+
+  deleteBackup(id) {
+    const entry = this.backups.find((backup) => backup.id === id);
+    if (!entry) return false;
+    return this.dropBackup(id);
+  }
+
+  /** Put one backup's files back into the profile. The caller restarts DSH to apply it. */
+  restoreBackup(id) {
+    if (this.busyUpdate || this.busyCheck) return { code: 'busy', message: '正在检查或更新插件，请等这轮结束再还原' };
+    const entry = this.backups.find((backup) => backup.id === id);
+    if (!entry) return { code: 'not-found', message: '这个备份已经不在了' };
+    // The state we are about to leave is itself worth keeping.
+    try {
+      this.ensureBackup('before-restore', null);
+    } catch {
+      /* the restore itself is what the operator asked for */
+    }
+    const dir = this.backupDir(id);
+    const restored = [];
+    const missing = [];
+    for (const name of Object.keys(entry.files ?? {})) {
+      const from = path.join(dir, name);
+      const to = path.join(this.profileDir, name);
+      try {
+        fs.copyFileSync(from, to);
+        restored.push(name);
+      } catch {
+        missing.push(name);
+      }
+    }
+    this.lastRestore = { at: nowIso(), backupId: id, restored, missing };
+    this.persist();
+    return { code: 'ok', restored, missing, restartRequired: true };
+  }
+
+  // ── history ────────────────────────────────────────────────────────────────
+
+  pushHistory({ runId, startedAt, finishedAt, cancelled }) {
+    const items = this.results.map((result) => ({
+      name: result.name,
+      title: result.title,
+      from: result.from,
+      to: result.to,
+      status: result.status,
+      message: result.message ?? null,
+      at: result.at ?? null,
+    }));
+    this.history.unshift({ id: runId, startedAt, finishedAt, cancelled: cancelled === true, items });
+    if (this.history.length > HISTORY_MAX) this.history.length = HISTORY_MAX;
+  }
+
+  clearHistory() {
+    this.history = [];
+    this.persist();
+  }
+
+  // ── check ──────────────────────────────────────────────────────────────────
+
+  async runCheck() {
+    if (this.busyCheck) return false;
+    if (this.busyUpdate) return false;
+    const manager = this.ctx.pluginManager;
+    if (!manager) {
+      this.check = { ...this.check, status: 'error', error: 'pluginManager 服务不可用', finishedAt: nowIso() };
+      this.persist();
+      return false;
+    }
+
+    this.busyCheck = true;
+    this.check = { status: 'running', startedAt: nowIso(), finishedAt: null, scanned: 0, total: 0, current: null, error: null };
+    this.items = [];
+    this.skipped = [];
+    this.upToDate = 0;
+    this.persist();
+
+    try {
+      const bundles = await manager.listBundles();
+      const candidates = (Array.isArray(bundles) ? bundles : []).filter(
+        (bundle) => bundle && typeof bundle.name === 'string' && bundle.installed !== false && bundle.update === 'registry',
+      );
+      this.check.total = candidates.length;
+      this.persist();
+
+      for (const bundle of candidates) {
+        this.check.current = bundle.name;
+        this.persist();
+        let listed;
+        try {
+          listed = await manager.listVersions(bundle.name, {});
+        } catch (error) {
+          this.skipped.push({ name: bundle.name, title: titleOf(bundle), reason: friendlyError(error), code: 'error' });
+          this.check.scanned += 1;
+          this.persist();
+          continue;
+        }
+
+        if (!listed || listed.status !== 'listed') {
+          this.skipped.push({ name: bundle.name, title: titleOf(bundle), reason: describeRefused(listed), code: listed?.problem ?? 'refused' });
+          this.check.scanned += 1;
+          this.persist();
+          continue;
+        }
+
+        const candidate = pickCandidate(listed.versions, { allowPrerelease: this.settings.includePrereleases === true });
+        if (candidate.version) {
+          this.items.push({
+            name: bundle.name,
+            title: titleOf(bundle),
+            from: listed.installed ?? bundle.version ?? '',
+            to: candidate.version.version,
+            publishedAt: candidate.version.publishedAt ?? null,
+            prerelease: candidate.version.prerelease === true,
+            description: bundle.meta?.description ?? bundle.description ?? null,
+            rows: Array.isArray(bundle.rows) ? bundle.rows.map((row) => row.rowId).filter(Boolean) : [],
+          });
+        } else if (candidate.reason) {
+          this.skipped.push({ name: bundle.name, title: titleOf(bundle), reason: candidate.reason, code: candidate.code });
+        } else {
+          this.upToDate += 1;
+        }
+        this.check.scanned += 1;
+        this.persist();
+      }
+
+      // Every plugin failing with a raw error is almost always "the network is
+      // gone", not "19 plugins are broken": say that once at the top instead of
+      // making the user read 19 identical rows.
+      const allErrored = this.check.scanned > 0 && this.skipped.length === this.check.scanned && this.skipped.every((entry) => entry.code === 'error');
+      if (allErrored) {
+        this.check.status = 'failed';
+        this.check.error = `检查失败：连不上插件源（${this.check.scanned} 个插件都没查成），可能是网络断了，稍后重试即可`;
+      } else {
+        this.check.status = 'done';
+      }
+    } catch (error) {
+      this.check.status = 'error';
+      this.check.error = friendlyError(error);
+    } finally {
+      this.check.current = null;
+      this.check.finishedAt = nowIso();
+      this.lastCheckAt = this.check.finishedAt;
+      this.busyCheck = false;
+      // keep results of an earlier round visible; the list is what changed
+      this.persist();
+    }
+    return true;
+  }
+
+  // ── update ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Synchronous admission: validates the selection and opens the queue.
+   * Returns the queued targets, or null when the request is rejected.
+   */
+  beginUpdate(names, { resume = false } = {}) {
+    if (this.busyUpdate || this.busyCheck) return null;
+    if (!this.ctx.pluginManager) return null;
+
+    const selected = resume
+      ? this.pending.slice()
+      : Array.isArray(names)
+        ? names.filter((name) => typeof name === 'string')
+        : [];
+    const targets = selected
+      .map((name) => this.items.find((item) => item.name === name))
+      .filter((item) => item && item.to);
+    if (targets.length === 0) return null;
+
+    this.busyUpdate = true;
+    this.update = {
+      status: 'running',
+      startedAt: nowIso(),
+      finishedAt: null,
+      current: null,
+      step: null,
+      done: 0,
+      total: targets.length,
+      cancel: false,
+      interruptReason: null,
+      runId: randomUUID(),
+      backupId: null,
+    };
+    this.results = [];
+    this.pending = targets.map((item) => item.name);
+    this.persist();
+    return targets;
+  }
+
+  /**
+   * Retry the native enable/reload step: the same thing the Plugins page's 启用
+   * does. It re-mounts the bundle with the code now on disk, which is enough for
+   * most updated plugins and only falls back to a restart when it is not.
+   */
+  async tryReload(name) {
+    const manager = this.ctx.pluginManager;
+    if (!manager || typeof manager.setBundleEnabled !== 'function') return null;
+    try {
+      const again = await manager.setBundleEnabled(name, true);
+      return again?.application ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * One update, through whatever native path this DSH version actually offers:
+   *   1. `updateBundle` — the versioned entry the official Plugins page uses;
+   *   2. `removeBundle` + `installBundle` — the same two steps that page falls
+   *      back to, kept here so a host that drops updateBundle only costs a
+   *      restart, not a broken button;
+   *   3. neither exists — say so in plain words instead of throwing.
+   */
+  async nativeUpdate(manager, item) {
+    if (typeof manager.updateBundle === 'function') {
+      const payload = await manager.updateBundle(item.name, item.to, { requestId: this.update.requestId });
+      return { mode: 'update', payload };
+    }
+    if (typeof manager.removeBundle === 'function' && typeof manager.installBundle === 'function') {
+      const removed = await manager.removeBundle(item.name);
+      if (removed && removed.application === 'failed') {
+        return { mode: 'fallback', payload: { from: item.from, to: item.to, step: 'remove', result: removed } };
+      }
+      const installed = await manager.installBundle(`${item.name}@${item.to}`, {
+        requestId: this.update.requestId,
+        expected: { name: item.name, version: item.to }
+      });
+      return { mode: 'fallback', payload: { from: item.from, to: item.to, step: 'install', result: installed } };
+    }
+    throw new Error('当前 DSH 版本没有提供原生更新方法（updateBundle 与 installBundle 都不可用），请在插件页手动更新这一个');
+  }
+
+  /** Runs the queue one plugin at a time; the HTTP route never waits for it. */
+  async runUpdate(targets) {
+    const manager = this.ctx.pluginManager;
+    if (!manager) {
+      this.busyUpdate = false;
+      this.update = { ...this.update, status: 'failed', finishedAt: nowIso(), interruptReason: 'pluginManager 服务不可用' };
+      this.persist();
+      return;
+    }
+    try {
+      try {
+        const backup = this.ensureBackup('before-update', this.update.runId);
+        if (backup) this.update.backupId = backup.id;
+        this.persist();
+      } catch (error) {
+        try {
+          console.warn('[dsh-batch-update] backup failed, updating without it: ' + messageOf(error));
+        } catch {
+          /* ignore */
+        }
+      }
+      for (const item of targets) {
+        if (this.update.cancel) break;
+        this.update.current = item.name;
+        this.update.step = 'checking';
+        this.update.requestId = randomUUID();
+        this.currentRequestId = this.update.requestId;
+        this.pending = this.pending.filter((name) => name !== item.name);
+        this.persist();
+
+        try {
+          const outcome = await this.nativeUpdate(manager, item);
+          const payload = outcome?.payload;
+          let application = payload?.result?.application ?? 'failed';
+          let message = null;
+          if (application === 'restart-required') {
+            this.update.step = 'installing';
+            this.persist();
+            const reloaded = await this.tryReload(item.name);
+            if (reloaded === 'applied') {
+              application = 'applied';
+              message = '已重新加载生效';
+            } else if (typeof reloaded === 'string') {
+              application = reloaded;
+            }
+          }
+          if (outcome?.mode === 'fallback' && !message && application === 'applied') {
+            message = '已更新（本 DSH 版本没有 updateBundle，走了等效的卸载 + 安装路径）';
+          }
+          const status =
+            application === 'applied' ? 'ok' : application === 'restart-required' ? 'restart' : application === 'overridden' ? 'warn' : 'failed';
+          this.results.push({
+            name: item.name,
+            title: item.title,
+            from: item.from,
+            to: item.to,
+            status,
+            application,
+            restartReason: payload?.result?.restartReason ?? null,
+            message:
+              message ??
+              (status === 'failed'
+                ? describeFailure(payload)
+                : status === 'warn'
+                  ? '已安装，但有更高优先级的配置覆盖了它'
+                  : status === 'restart'
+                    ? restartText(payload?.result)
+                    : null),
+            at: nowIso(),
+          });
+        } catch (error) {
+          this.results.push({
+            name: item.name,
+            title: item.title,
+            from: item.from,
+            to: item.to,
+            status: 'failed',
+            application: 'failed',
+            message: messageOf(error),
+            at: nowIso(),
+          });
+        }
+
+        this.update.done += 1;
+        this.update.step = null;
+        this.persist();
+
+        // The plugin that owns this page was just replaced on disk.
+        if (item.name === 'dsh-batch-update') {
+          this.update.interruptReason = '更新管理器自身已更新，需要重启 DSH 才能继续';
+          break;
+        }
+      }
+    } finally {
+      const cancelled = this.update.cancel;
+      this.update.status = cancelled ? 'cancelled' : 'done';
+      this.update.finishedAt = nowIso();
+      this.update.current = null;
+      this.update.step = null;
+      this.currentRequestId = null;
+      this.busyUpdate = false;
+      if (!cancelled && this.pending.length > 0) {
+        this.update.interruptReason = this.update.interruptReason ?? '还有插件未更新';
+      }
+      // A round with a failure keeps its backup for good: that is the state to go back to.
+      if (this.update.backupId && this.results.some((result) => result.status === 'failed')) {
+        const backup = this.backups.find((entry) => entry.id === this.update.backupId);
+        if (backup) {
+          backup.failed = true;
+          backup.lastRunId = this.update.runId;
+        }
+      }
+      try {
+        this.pushHistory({
+          runId: this.update.runId,
+          startedAt: this.update.startedAt,
+          finishedAt: this.update.finishedAt,
+          cancelled,
+        });
+      } catch {
+        /* history is a convenience, never the outcome */
+      }
+      try {
+        this.pruneBackups();
+        this.purgeTrash();
+      } catch {
+        /* cleanup must never fail the round */
+      }
+      this.persist();
+    }
+    return true;
+  }
+
+  cancel() {
+    if (this.update.status !== 'running') return false;
+    this.update.cancel = true;
+    this.persist();
+    return true;
+  }
+
+  onProgress(progress) {
+    if (!progress || this.update.status !== 'running') return;
+    if (this.currentRequestId && progress.requestId !== this.currentRequestId) return;
+    const step = progress.step;
+    if (!step || step === this.update.step) return;
+    this.update.step = step;
+    this.persist();
+  }
+}
+
+function send(res, status, body) {
+  try {
+    const text = JSON.stringify(body);
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(text);
+  } catch {
+    try {
+      res.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        resolve({});
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+/** Cross-site POST carries an Origin that differs from Host; loopback scripts carry none. */
+function crossOrigin(req) {
+  const origin = req.headers?.origin;
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    const host = String(req.headers?.host ?? '');
+    return !(parsed.host === host && (parsed.protocol === 'http:' || parsed.protocol === 'https:'));
+  } catch {
+    return true;
+  }
+}
+
+export function apply(ctx) {
+  const center = new BatchUpdater(ctx);
+
+  // Background schedule: silent registry checks only, never installs.
+  let timers = [];
+  const clearTimers = () => {
+    for (const timer of timers) clearTimeout(timer);
+    timers = [];
+  };
+  const armSchedule = () => {
+    clearTimers();
+    const settings = center.settings;
+    const trigger = () => {
+      if (center.busyCheck || center.busyUpdate) return;
+      void center.runCheck();
+    };
+    if (settings.checkOnStart) {
+      timers.push(setTimeout(trigger, Math.max(0, Number(settings.startupDelaySeconds) || 0) * 1000));
+    }
+    const hours = Number(settings.intervalHours) || 0;
+    if (hours > 0) {
+      timers.push(setInterval(trigger, hours * 60 * 60 * 1000));
+    }
+  };
+  center.onSettings = armSchedule;
+  ctx.effect(() => {
+    armSchedule();
+    return clearTimers;
+  }, 'dsh-batch-update: background check schedule');
+
+  ctx.on('plugin-manager/update-state', (progress) => {
+    try {
+      center.onProgress(progress);
+    } catch {
+      /* never let a progress notification break the update */
+    }
+  });
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'prefix',
+        path: ROUTE,
+        handler: async (req, res) => {
+          try {
+            const url = new URL(req.url ?? '/', 'http://dsh.local');
+            const route = url.pathname;
+            const method = String(req.method ?? 'GET').toUpperCase();
+
+            if (method !== 'GET' && crossOrigin(req)) {
+              return send(res, 403, { ok: false, error: { code: 'forbidden', message: 'cross-origin request rejected' } });
+            }
+
+            if (method === 'GET' && (route === ROUTE || route === `${ROUTE}/state`)) {
+              return send(res, 200, { ok: true, data: center.snapshot() });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/check`) {
+              if (center.busyCheck) return send(res, 200, { ok: true, data: { started: false, running: true } });
+              if (center.busyUpdate) return send(res, 409, { ok: false, error: { code: 'busy', message: '正在更新插件，检查会稍后开始' } });
+              void center.runCheck();
+              return send(res, 200, { ok: true, data: { started: true } });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/update`) {
+              const body = await readBody(req);
+              if (center.busyUpdate) return send(res, 409, { ok: false, error: { code: 'busy', message: '已经有一轮更新在进行中' } });
+              if (center.busyCheck) return send(res, 409, { ok: false, error: { code: 'busy', message: '正在检查更新，请稍等' } });
+              const names = Array.isArray(body?.names) ? body.names : body?.resume === true ? [] : center.items.map((item) => item.name);
+              if (body?.resume === true && center.pending.length === 0) {
+                return send(res, 409, { ok: false, error: { code: 'nothing', message: '没有待继续的更新' } });
+              }
+              if (names.length === 0 && body?.resume !== true) {
+                return send(res, 400, { ok: false, error: { code: 'nothing', message: '没有选中可更新的插件' } });
+              }
+              const targets = center.beginUpdate(names, { resume: body?.resume === true });
+              if (!targets) return send(res, 409, { ok: false, error: { code: 'nothing', message: '没有可更新的目标' } });
+              void center.runUpdate(targets).catch((error) => {
+                try {
+                  console.error('[dsh-batch-update] update loop failed: ' + messageOf(error));
+                } catch {
+                  /* ignore */
+                }
+              });
+              return send(res, 200, { ok: true, data: center.snapshot() });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/cancel`) {
+              const cancelled = center.cancel();
+              return send(res, 200, { ok: true, data: { cancelled, state: center.snapshot() } });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/settings`) {
+              const body = await readBody(req);
+              const settings = center.patchSettings(body);
+              return send(res, 200, { ok: true, data: { settings, state: center.snapshot() } });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/backup/restore`) {
+              const body = await readBody(req);
+              const id = typeof body?.id === 'string' ? body.id : '';
+              const outcome = center.restoreBackup(id);
+              if (outcome.code !== 'ok') return send(res, outcome.code === 'busy' ? 409 : 404, { ok: false, error: outcome });
+              return send(res, 200, { ok: true, data: { ...outcome, state: center.snapshot() } });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/backup/pin`) {
+              const body = await readBody(req);
+              const entry = center.setPinned(typeof body?.id === 'string' ? body.id : '', body?.pinned === true);
+              if (!entry) return send(res, 404, { ok: false, error: { code: 'not-found', message: '这个备份已经不在了' } });
+              return send(res, 200, { ok: true, data: { backup: entry, state: center.snapshot() } });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/backup/delete`) {
+              const body = await readBody(req);
+              const removed = center.deleteBackup(typeof body?.id === 'string' ? body.id : '');
+              if (!removed) return send(res, 404, { ok: false, error: { code: 'not-found', message: '这个备份已经不在了' } });
+              return send(res, 200, { ok: true, data: { state: center.snapshot() } });
+            }
+
+            if (method === 'POST' && route === `${ROUTE}/history/clear`) {
+              center.clearHistory();
+              return send(res, 200, { ok: true, data: { state: center.snapshot() } });
+            }
+
+            return send(res, 404, { ok: false, error: { code: 'not-found', message: `unknown route ${method} ${route}` } });
+          } catch (error) {
+            return send(res, 500, { ok: false, error: { code: 'internal', message: messageOf(error) } });
+          }
+        },
+      }),
+    'dsh-batch-update: http routes',
+  );
+}

@@ -1,0 +1,6 @@
+# dsh-batch-update bundle patch layer: installable via
+#   plugin_manager install_bundle <absolute dir>
+# This declares the plugin's own loader entry, inserted into the profile tree.
+- insert:
+    - id: dsh-batch-update
+      name: 'dsh-batch-update'
