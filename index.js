@@ -930,7 +930,127 @@ class BatchUpdater {
     return out;
   }
 
-  beginUpdate(names, { resume = false, allowDisable = false } = {}) {
+  /**
+   * The loader rows a bundle has mounted right now, each carrying the entry id the
+   * per-plugin switch takes (`include:<rowId>`). Rows that are not mounted, or that
+   * have no entry id, are dropped: they cannot be switched and do not block an update.
+   */
+  async mountedRows(name) {
+    const manager = this.ctx.pluginManager;
+    const live = this.liveEntries();
+    const rows = [];
+    const seen = new Set();
+    let bundles = [];
+    try {
+      bundles = await manager.listBundles();
+    } catch {
+      return rows;
+    }
+    const bundle = (Array.isArray(bundles) ? bundles : []).find((item) => item && item.name === name);
+    for (const row of Array.isArray(bundle?.rows) ? bundle.rows.map(normaliseRow).filter(Boolean) : []) {
+      if (!row.entryId || seen.has(row.entryId) || !rowIsLive(row, live)) continue;
+      seen.add(row.entryId);
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  /**
+   * Switch one plugin entry on or off. The manager keys entries by the tree-qualified
+   * id, so a host that only knows the bare row id is retried once without the prefix.
+   */
+  async switchEntry(manager, entryId, enabled) {
+    const bare = typeof entryId === 'string' && entryId.includes(':') ? entryId.slice(entryId.indexOf(':') + 1) : null;
+    const attempts = bare && bare !== entryId ? [entryId, bare] : [entryId];
+    let last = null;
+    for (const id of attempts) {
+      try {
+        return await manager.setPluginEnabled(id, enabled);
+      } catch (error) {
+        last = error;
+        const code = String((error && error.code) || '');
+        if (code === 'unknown-plugin') continue;
+        throw error;
+      }
+    }
+    throw last ?? new Error('插件的启用状态没能改过来');
+  }
+
+  /**
+   * Stop everything a bundle has mounted before it is replaced.
+   *
+   * A bundle-level deselect only rewrites the profile manifest: with HMR mounted the
+   * host answers `restart-required / package-moved` and returns before it applies the
+   * generation, so every row keeps running and `updateBundle` then refuses with
+   * `bundle-in-use`. Switching the rows off through the plugin entries is what the
+   * Plugins page's own switch does, and that one applies live.
+   * @returns the entries switched off, the bundles still running, and why.
+   */
+  async unplugForUpdate(name) {
+    const manager = this.ctx.pluginManager;
+    const entries = [];
+    const errors = [];
+    let restartReason = null;
+    if (manager && typeof manager.setPluginEnabled === 'function') {
+      for (const row of await this.mountedRows(name)) {
+        try {
+          const outcome = await this.switchEntry(manager, row.entryId, false);
+          if (outcome?.application === 'failed') errors.push(`${row.entryId}: 停用失败`);
+          else {
+            entries.push(row.entryId);
+            if (outcome?.restartReason) restartReason = outcome.restartReason;
+          }
+        } catch (error) {
+          errors.push(`${row.entryId}: ${messageOf(error)}`);
+        }
+      }
+    }
+    let left = await this.runningPlugins([name]);
+    if (left.length > 0 && manager && typeof manager.setBundleEnabled === 'function') {
+      // Last resort, and only when it is honest about it: this path cannot apply live.
+      try {
+        const outcome = await manager.setBundleEnabled(name, false);
+        if (outcome?.application === 'failed' || outcome?.application === 'restart-required') {
+          restartReason = outcome?.restartReason ?? restartReason;
+          errors.push(`bundle 停用没有即时生效（${outcome?.restartReason ?? outcome?.application}）`);
+        }
+      } catch (error) {
+        errors.push(messageOf(error));
+      }
+      left = await this.runningPlugins([name]);
+    }
+    return { entries, left, errors, restartReason };
+  }
+
+  /**
+   * Put back the plugins a past round unplugged for its update. A round that died
+   * between the unplug and the re-enable leaves them switched off in the profile
+   * manifest, and the next start would honour that.
+   */
+  reviveLeftovers() {
+    const rows = Array.isArray(this.update?.disabledEntries) ? this.update.disabledEntries.slice() : [];
+    const manager = this.ctx.pluginManager;
+    if (rows.length === 0 || !manager || typeof manager.setPluginEnabled !== 'function') return Promise.resolve(0);
+    return (async () => {
+      let revived = 0;
+      for (const row of rows) {
+        try {
+          await this.switchEntry(manager, row.entryId, true);
+          revived += 1;
+        } catch {
+          /* a package that is gone answers `unknown-plugin`; nothing to switch back */
+        }
+        this.update.disabledEntries = (this.update.disabledEntries ?? []).filter((entry) => entry !== row);
+      }
+      if (!this.busyUpdate) {
+        this.update.disabledNames = [];
+        this.persist();
+      }
+      return revived;
+    })();
+  }
+
+  beginUpdate(names, { resume = false, allowDisable = false, remember = false } = {}) {
     if (this.busyUpdate || this.busyCheck) return null;
     if (!this.ctx.pluginManager) return null;
 
@@ -958,7 +1078,9 @@ class BatchUpdater {
       runId: randomUUID(),
       backupId: null,
       allowDisable: allowDisable === true,
+      remember: remember === true,
       disabledNames: [],
+      disabledEntries: [],
     };
     this.results = [];
     this.pending = targets.map((item) => item.name);
@@ -1048,9 +1170,19 @@ class BatchUpdater {
             if (!this.update.allowDisable) throw new NeedsOff(running[0]);
             this.update.step = 'off';
             this.persist();
-            const unplugged = await manager.setBundleEnabled(item.name, false);
-            if (unplugged?.application === 'failed') throw new Error('停用失败，可能还有别的插件在用它，已跳过');
-            this.update.disabledNames = this.update.disabledNames.concat(item.name);
+            const unplugged = await this.unplugForUpdate(item.name);
+            if (unplugged.entries.length > 0) {
+              this.update.disabledEntries = (this.update.disabledEntries ?? []).concat(
+                unplugged.entries.map((entryId) => ({ name: item.name, entryId })),
+              );
+            }
+            if (unplugged.left.length > 0) {
+              const hint = unplugged.restartReason ? '（需要重启 DSH 才能生效）' : '';
+              const why = unplugged.errors.length > 0 ? `：${unplugged.errors.join('；')}` : '';
+              throw new Error(`停用没生效${hint}，已跳过 ${unplugged.left[0]?.name ?? item.name}${why}`);
+            }
+            // "不再弹窗" is a promise about a working round, so it is recorded when the
+            // round ends clean (see `finally`), not the moment an unplug succeeds.
             this.update.step = 'checking';
             this.persist();
           }
@@ -1118,6 +1250,20 @@ class BatchUpdater {
           });
         }
 
+        const switched = (this.update.disabledEntries ?? []).filter((row) => row.name === item.name);
+        if (switched.length > 0) {
+          this.update.step = 'on';
+          this.persist();
+          for (const row of switched) {
+            try {
+              await this.switchEntry(manager, row.entryId, true);
+            } catch {
+              /* the safety net in `finally` retries */
+            }
+            this.update.disabledEntries = (this.update.disabledEntries ?? []).filter((entry) => entry !== row);
+          }
+        }
+
         if (this.update.disabledNames.includes(item.name)) {
           this.update.step = 'on';
           this.persist();
@@ -1141,6 +1287,14 @@ class BatchUpdater {
       }
     } finally {
       // Whatever happened, nothing stays unplugged because of this round.
+      for (const row of (this.update.disabledEntries ?? []).slice()) {
+        try {
+          await this.switchEntry(manager, row.entryId, true);
+        } catch {
+          /* the next start re-enables it from the profile manifest */
+        }
+      }
+      this.update.disabledEntries = [];
       for (const name of this.update.disabledNames.slice()) {
         try {
           await manager.setBundleEnabled(name, true);
@@ -1156,6 +1310,16 @@ class BatchUpdater {
       this.update.step = null;
       this.currentRequestId = null;
       this.busyUpdate = false;
+      // Only a round that finished clean may keep the "do not ask again" promise:
+      // a round that ran into a plugin it could not stop has to ask next time.
+      const cleanRound = !cancelled && !this.results.some((result) => result.status === 'failed');
+      if (this.update.remember === true && cleanRound && this.settings.autoDisableInUse !== true) {
+        try {
+          this.patchSettings({ autoDisableInUse: true });
+        } catch {
+          /* the setting is a convenience; the round's outcome does not depend on it */
+        }
+      }
       // Hold on to the outcome: the page lists the plugins this round could not
       // finish at the bottom, with the reason, and a manual check is what clears them.
       if (this.results.length > 0) {
@@ -1342,6 +1506,16 @@ export function apply(ctx) {
     }
   }
 
+  // A round that was cut short may have left a plugin switched off; put it back.
+  const revive = setTimeout(() => {
+    try {
+      if (!center.busyUpdate && !center.busyCheck) void center.reviveLeftovers();
+    } catch {
+      /* a boot-time repair must never break startup */
+    }
+  }, 2000);
+  revive.unref?.();
+
   // Background schedule: silent registry checks only, never installs.
   let timers = [];
   const clearTimers = () => {
@@ -1427,6 +1601,7 @@ export function apply(ctx) {
               const targets = center.beginUpdate(names, {
                 resume: body?.resume === true,
                 allowDisable: body?.allowDisable === true,
+                remember: body?.remember === true,
               });
               if (!targets) return send(res, 409, { ok: false, error: { code: 'nothing', message: '没有可更新的目标' } });
               void center.runUpdate(targets).catch((error) => {

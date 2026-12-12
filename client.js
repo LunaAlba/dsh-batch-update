@@ -635,7 +635,9 @@ window.__ModuleLoader__.load({
           const allowDisable = options?.allowDisable === true;
           setAction({ busy: 'update', error: null, notice: null });
           try {
-            const body = resume ? { resume: true, allowDisable } : { names, allowDisable };
+            const body = resume
+              ? { resume: true, allowDisable }
+              : { names, allowDisable, remember: options?.remember === true };
             const answer = await postJSON(API + '/update', body);
             if (!answer.ok) setAction({ busy: null, error: answer.error?.message ?? 'update', notice: null });
             else setAction({ busy: null, error: null, notice: null });
@@ -650,7 +652,7 @@ window.__ModuleLoader__.load({
       const startUpdate = useCallback(
         async (names, resume) => {
           if (resume) {
-            await sendUpdate([], { resume: true });
+            await sendUpdate([], { resume: true, allowDisable: (snap?.settings?.autoDisableInUse ?? false) === true });
             return;
           }
           if ((snap?.settings?.autoDisableInUse ?? false) === true) {
@@ -704,9 +706,10 @@ window.__ModuleLoader__.load({
         const job = pending;
         if (!job) return;
         setPending(null);
-        if (job.remember) await saveSettings({ autoDisableInUse: true });
-        await sendUpdate(job.names, { allowDisable: true });
-      }, [pending, saveSettings, sendUpdate]);
+        // The server turns "remember" on only after an unplug actually worked, so a
+        // round that could not stop its plugins does not silence the next dialog.
+        await sendUpdate(job.names, { allowDisable: true, remember: job.remember === true });
+      }, [pending, sendUpdate]);
 
       const restoreBackup = useCallback(
         async (entry) => {
