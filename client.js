@@ -1302,31 +1302,74 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       let t = (key, params) => formatText((zh[key] ?? en[key] ?? key), params);
-      const liveLang = () => {
+      /**
+       * The active locale, in whatever shape the host hands it over.
+       *
+       * DSH 0.3.0 changed ctx.locale.getLocale() to return the whole snapshot
+       * ({active, locales, revision}) instead of the bare tag, so a plain
+       * String() would end up as "[object Object]". Older hosts only know
+       * getLocale() -> string and getSnapshot() -> {locale}. Every shape is
+       * probed; "" means "the host told us nothing".
+       */
+      const readLocaleTag = () => {
+        const fromSnapshot = (snapshot) => {
+          if (!snapshot || typeof snapshot !== 'object') return '';
+          if (typeof snapshot.active === 'string' && snapshot.active) return snapshot.active;
+          if (typeof snapshot.locale === 'string' && snapshot.locale) return snapshot.locale;
+          return '';
+        };
         try {
+          if (typeof ctx.locale.getSnapshot === 'function') {
+            const tag = fromSnapshot(ctx.locale.getSnapshot());
+            if (tag) return tag;
+          }
           if (typeof ctx.locale.getLocale === 'function') {
             const value = ctx.locale.getLocale();
-            if (value) return String(value);
+            if (typeof value === 'string' && value) return value;
+            const tag = fromSnapshot(value);
+            if (tag) return tag;
           }
         } catch {
           /* fall through */
         }
-        return localeTag;
+        return '';
       };
+      const liveLang = () => {
+        return readLocaleTag() || localeTag;
+      };
+      /**
+       * Registering the same namespace+locale twice throws on DSH 0.3.0
+       * ("locale namespace ... already has locale ..."). That must not take
+       * the live-locale subscription down with it, so the dictionary
+       * registration and the subscription get their own try blocks.
+       */
       try {
-        ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-batch-update: dictionaries');
-        t = ctx.locale.bind(NS);
-        const readLocale = () => {
+        ctx.effect(() => {
           try {
-            if (typeof ctx.locale.getLocale === 'function') return String(ctx.locale.getLocale());
-            if (typeof ctx.locale.getSnapshot === 'function') {
-              const snapshot = ctx.locale.getSnapshot();
-              if (snapshot && snapshot.locale) return String(snapshot.locale);
+            const off = ctx.locale.register(NS, { zh, en });
+            return typeof off === 'function' ? off : () => {};
+          } catch (error) {
+            // Already registered (a re-apply of this plugin): keep the
+            // existing dictionaries and carry on.
+            try {
+              console.warn('[dsh-batch-update] locale register skipped: ' + String((error && error.message) || error));
+            } catch {
+              /* ignore */
             }
-          } catch {
-            /* fall through */
+            return () => {};
           }
-          return localeTag;
+        }, 'dsh-batch-update: dictionaries');
+        t = ctx.locale.bind(NS);
+      } catch (error) {
+        try {
+          console.warn('[dsh-batch-update] locale degraded: ' + String((error && error.message) || error));
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        const readLocale = () => {
+          return readLocaleTag() || localeTag;
         };
         localeTag = readLocale();
         ctx.effect(

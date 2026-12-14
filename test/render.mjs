@@ -95,29 +95,78 @@ const moduleExports = captured.factory((name) => {
 
 const registrations = [];
 let activeLocale = 'zh-CN';
-const ctx = {
-  locale: {
-    register: () => {},
-    bind: () => (key) => key,
-    getLocale: () => activeLocale,
-    subscribe: () => () => {},
-    getSnapshot: () => ({ locale: activeLocale }),
-  },
-  slots: {
-    inject: (key, factory) => {
-      if (key !== 'settings.section') throw new Error('unexpected inject: ' + key);
-      factory();
-    },
-    register: (options, component) => {
-      registrations.push({ options, component });
-      return () => {};
-    },
-  },
-  effect: (fn) => {
-    const dispose = fn();
-    return typeof dispose === 'function' ? dispose : () => {};
-  },
+let localeSnapshotShape = 'snapshot';
+let registerThrows = false;
+const warnings = [];
+const originalWarn = console.warn;
+console.warn = (...args) => {
+  warnings.push(args.map(String).join(' '));
+  originalWarn(...args);
 };
+
+/**
+ * A fake locale service.
+ *
+ * DSH 0.3.0 hands out the whole snapshot ({active, locales, revision}) from
+ * getLocale()/getSnapshot(), while older hosts hand out the bare tag. The
+ * register() call throws when the namespace already owns that locale, so the
+ * fake can reproduce that too.
+ */
+function makeLocaleService() {
+  const calls = { register: 0, bind: 0, subscribe: 0, getLocale: 0, getSnapshot: 0 };
+  const snapshot = () =>
+    localeSnapshotShape === 'snapshot' ? { active: activeLocale, locales: ['zh', 'en'], revision: 1 } : { locale: activeLocale };
+  return {
+    calls,
+    service: {
+      register: () => {
+        calls.register += 1;
+        if (registerThrows) throw new Error('locale namespace "dsh-batch-update" already has locale "zh"');
+        return () => {};
+      },
+      bind: () => {
+        calls.bind += 1;
+        return (key) => key;
+      },
+      getLocale: () => {
+        calls.getLocale += 1;
+        return localeSnapshotShape === 'snapshot' ? snapshot() : activeLocale;
+      },
+      subscribe: () => {
+        calls.subscribe += 1;
+        return () => {};
+      },
+      getSnapshot: () => {
+        calls.getSnapshot += 1;
+        // Older hosts only hand out a bare tag through getLocale(); no snapshot there.
+        return localeSnapshotShape === 'snapshot' ? snapshot() : undefined;
+      },
+    },
+  };
+}
+
+function makeCtx(localeService) {
+  return {
+    locale: localeService,
+    slots: {
+      inject: (key, factory) => {
+        if (key !== 'settings.section') throw new Error('unexpected inject: ' + key);
+        factory();
+      },
+      register: (options, component) => {
+        registrations.push({ options, component });
+        return () => {};
+      },
+    },
+    effect: (fn) => {
+      const dispose = fn();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+  };
+}
+
+const locale = makeLocaleService();
+const ctx = makeCtx(locale.service);
 
 const checks = [];
 const check = (name, ok, detail) => {
@@ -539,6 +588,56 @@ try {
   check('in-use dialog flow renders without crashing', false, dialogError);
 }
 preflightBody = null;
+
+// ── locale service tolerance (DSH 0.3.0 snapshot shape, duplicate register) ──
+{
+  const snapshotLocale = makeLocaleService();
+  let snapshotError = null;
+  try {
+    moduleExports.apply(makeCtx(snapshotLocale.service));
+  } catch (error) {
+    snapshotError = String((error && error.message) || error);
+  }
+  check(
+    'applies on the DSH 0.3.0 snapshot locale shape',
+    snapshotError === null && snapshotLocale.calls.register === 1 && snapshotLocale.calls.subscribe === 1,
+    snapshotError || JSON.stringify(snapshotLocale.calls),
+  );
+
+  localeSnapshotShape = 'bare';
+  const bareLocale = makeLocaleService();
+  let bareError = null;
+  try {
+    moduleExports.apply(makeCtx(bareLocale.service));
+  } catch (error) {
+    bareError = String((error && error.message) || error);
+  }
+  localeSnapshotShape = 'snapshot';
+  check(
+    'still applies when the host hands out a bare locale tag',
+    bareError === null && bareLocale.calls.subscribe === 1,
+    bareError || JSON.stringify(bareLocale.calls),
+  );
+
+  registerThrows = true;
+  warnings.length = 0;
+  const duplicateLocale = makeLocaleService();
+  let duplicateError = null;
+  try {
+    moduleExports.apply(makeCtx(duplicateLocale.service));
+  } catch (error) {
+    duplicateError = String((error && error.message) || error);
+  }
+  registerThrows = false;
+  check(
+    'a duplicate locale registration still leaves the locale subscription alive',
+    duplicateError === null &&
+      duplicateLocale.calls.register === 1 &&
+      duplicateLocale.calls.subscribe === 1 &&
+      warnings.some((line) => line.includes('locale register skipped')),
+    duplicateError || JSON.stringify(duplicateLocale.calls),
+  );
+}
 
 const failed = checks.filter((entry) => !entry.ok);
 console.log('\n' + (checks.length - failed.length) + '/' + checks.length + ' render checks passed');
