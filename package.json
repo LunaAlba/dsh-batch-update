@@ -1,6 +1,6 @@
 {
   "name": "dsh-batch-update",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": false,
   "type": "module",
   "description": "勾选式批量更新已安装的 DSH 插件：走 DSH 原生更新引擎（不碰 pnpm），更新前自动备份、失败自动回滚，关掉页面也继续跑。",
@@ -23,7 +23,7 @@
     "url": "https://github.com/LunaAlba/dsh-batch-update/issues"
   },
   "engines": {
-    "dsh": ">=0.2.0-0 <0.4.0-0",
+    "dsh": ">=0.2.0-0 <0.5.0-0",
     "node": ">=20.0.0"
   },
   "exports": {

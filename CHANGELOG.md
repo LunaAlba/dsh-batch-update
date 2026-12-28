@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2
+
+- 新：无，本次为 DSH 0.4 兼容性补丁。
+- 修：放宽 `engines.dsh` 兼容范围为 `>=0.2.0-0 <0.5.0-0`，纳入 0.4.x（包括 `0.4.0-rc.1` 这类预发布版本），同时保留 0.2 与 0.3 的兼容。此前范围上限为 `<0.4.0-0`，升级到 DSH 0.4 后插件被判定为 `incompatible-version`，宿主入口与设置页均不加载，看起来像“插件没了”；插件文件本身并未丢失。
+- 测：`npm test` 全部通过（logic 41、in-use 32、recover 11、features、offline、render 68）。在 DSH `0.4.0-rc.1` 下实测：兼容性报错消失，插件管理器中的 `dsh-batch-update` 入口为 `active`，设置页的“插件更新”槽位重新注册为 `active`。
+- 升级：无破坏性改动，只更新兼容范围；安装本版本后即可在 DSH 0.4.x（含该预发布版）正常加载。
+
 ## 1.1.1
 
 - 修：适配 DSH 0.3.0-rc.2。0.3.0 的 `ctx.locale.getLocale()` 不再返回裸语言标签，而是整个快照（`{active, locales, revision}`），旧写法直接 `String()` 会拿到 `[object Object]`。现在按顺序探测 `getSnapshot()` 与 `getLocale()`，兼容裸字符串、`{locale}` 和 `{active}` 三种形态，取不到就回落到内置中文。
